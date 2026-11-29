@@ -14,8 +14,12 @@ All notable changes to this project will be documented in this file. The format 
   `vendor`, `node_modules`, …) and gives each project its own checks in its
   own directory: a nested Go module the root's `go test ./...` never visits,
   a web app whose tests sit beside its code. A root holding two stacks gets
-  both. Cargo workspace members are left to the workspace; more than twelve
-  projects keeps the largest and reports `projects_omitted`.
+  both. A Cargo workspace root runs `cargo test --workspace`, and a crate it
+  lists as a member is left to it (an excluded or unlisted crate keeps its
+  own checks). A project with nothing to run is not one; more than twelve
+  projects keeps the largest and reports `projects_omitted`. A nested
+  project reads the configuration above it: the repository's lockfile or
+  `packageManager`, `uv.lock`, golangci-lint config.
 - **Node checks use the repository's package manager.** `yarn`, `pnpm` or
   `bun` when `packageManager` or the lockfile says so (a workspace member
   reads the lockfile above it), `npm` otherwise. With no typecheck script, a
@@ -25,10 +29,15 @@ All notable changes to this project will be documented in this file. The format 
   differs from "All detected". Its checks carry `scope: "changed"`, and
   `run_profile.py` runs them on the pull request's changes (the diff against
   the PR's base, plus uncommitted and untracked files): `go test {packages}`
-  and `go vet {packages}` on the Go package folders holding a changed file,
-  `eslint {files}` on the changed files, and a project's whole suite only
-  when a changed file belongs to that project. Folders the default Go build
-  has no files in are dropped (`go list`). A check no changed file reaches is
+  and `go vet {packages}` on the Go packages the changed files belong to
+  (any file, so an embedded asset or a `testdata` fixture counts; `go.mod`
+  or `go.sum` means `./...`), the lint script's own ESLint options on the
+  changed files (`eslint --max-warnings 0 {files}`; a script that chains a
+  second tool or carries an unknown option stays whole), and a project's
+  whole suite only when a changed file belongs to that project. Folders the
+  default Go build has no files in are dropped (`go list`). A moved file
+  changes both its old and its new package, and one timeout covers all of a
+  check's batches. A check no changed file reaches is
   `skipped`; when every check is, the run is `verification: "skipped"` with
   a `reason`, never `passed`. Unknown changes (no resolvable base) run the
   checks on everything and say so. `run_profile.py` takes `--base <ref>`.

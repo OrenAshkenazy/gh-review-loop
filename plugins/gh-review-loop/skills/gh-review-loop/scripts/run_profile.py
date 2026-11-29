@@ -36,7 +36,6 @@ FILES_PLACEHOLDER = "{files}"
 _FILES_PER_RUN = 200
 # Directories the go tool itself ignores inside a module.
 _GO_IGNORED_DIR_PREFIXES = (".", "_")
-_GO_IGNORED_DIRS = frozenset({"testdata", "vendor"})
 
 
 def _output_tail(text: str) -> str:
@@ -104,7 +103,7 @@ class ProfileRunResult:
 
 
 def _run_argv(
-    name: str, command: str, required: bool, argv: list[str], cwd: Path, timeout: int
+    name: str, command: str, required: bool, argv: list[str], cwd: Path, timeout: float
 ) -> CheckResult:
     start = time.monotonic()
     try:
@@ -145,7 +144,8 @@ def _check_timeout(check: dict[str, Any], default: int) -> int:
         return default
     try:
         timeout = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: a hand-edited 1e999 parses as infinity.
         return default
     return timeout if timeout > 0 else default
 
@@ -183,31 +183,48 @@ def _owned_files(
     return owned
 
 
-def _go_package_dirs(cwd: Path, files: list[str], timeout: int) -> list[str]:
-    """``./dir`` arguments for the Go packages that hold a changed ``.go`` file.
+def _go_package_dirs(cwd: Path, files: list[str], timeout: float) -> list[str]:
+    """``./dir`` arguments for the Go packages the changed ``files`` belong to.
 
-    Directories the go tool ignores are left out, as is a directory whose Go
-    files are all gone. ``go list`` then drops the ones the default build sees
-    no Go file in (a folder built only under another tag or target), which
-    ``go test`` would fail on; when it cannot run, the list is used as is.
+    Any changed file counts, not only ``.go`` ones: a package embeds assets
+    (``//go:embed``) and reads ``testdata``, so each file is given to the
+    nearest folder at or above it that holds Go files. A changed ``go.mod``
+    or ``go.sum`` reaches every package (``./...``). Folders the go tool
+    ignores (``vendor``, dot and underscore folders) are left out, and a
+    file under ``testdata`` belongs to the package that folder sits in.
+    ``go list`` then drops the folders the default build sees no Go file in
+    (built only under another tag or target), which ``go test`` would fail
+    on; when it cannot run, the list is used as is.
     """
+    if any(path in ("go.mod", "go.sum") for path in files):
+        return ["./..."]
+    has_go: dict[str, bool] = {}
+
+    def holds_go(folder: str) -> bool:
+        if folder not in has_go:
+            try:
+                has_go[folder] = any((cwd / folder).glob("*.go"))
+            except OSError:
+                has_go[folder] = False
+        return has_go[folder]
+
     directories: list[str] = []
     for path in files:
-        if not path.endswith(".go"):
+        parts = path.split("/")[:-1]
+        if any(part == "vendor" or part.startswith(_GO_IGNORED_DIR_PREFIXES) for part in parts):
             continue
-        folder = path.rpartition("/")[0]
-        parts = folder.split("/") if folder else []
-        if any(part in _GO_IGNORED_DIRS or part.startswith(_GO_IGNORED_DIR_PREFIXES) for part in parts):
-            continue
-        argument = f"./{folder}" if folder else "."
-        if argument in directories:
-            continue
-        try:
-            has_go = any((cwd / folder).glob("*.go"))
-        except OSError:
-            has_go = False
-        if has_go:
-            directories.append(argument)
+        if "testdata" in parts:
+            parts = parts[:parts.index("testdata")]
+        while True:
+            folder = "/".join(parts)
+            if holds_go(folder):
+                argument = f"./{folder}" if folder else "."
+                if argument not in directories:
+                    directories.append(argument)
+                break
+            if not parts:
+                break
+            parts = parts[:-1]
     if not directories:
         return []
     buildable = _go_buildable_dirs(cwd, directories, timeout)
@@ -220,17 +237,18 @@ def _go_package_dirs(cwd: Path, files: list[str], timeout: int) -> list[str]:
         return directories
 
 
-def _go_buildable_dirs(cwd: Path, directories: list[str], timeout: int) -> set[Path] | None:
+def _go_buildable_dirs(cwd: Path, directories: list[str], timeout: float) -> set[Path] | None:
     """The directories among ``directories`` the default build has Go files in.
 
     None when ``go list`` cannot say (no go toolchain, not a module, a
     timeout): the caller then keeps every directory.
     """
-    template = "{{if or .GoFiles .TestGoFiles .XTestGoFiles}}{{.Dir}}{{end}}"
+    # CgoFiles: a package whose files all import "C" has no GoFiles.
+    template = "{{if or .GoFiles .CgoFiles .TestGoFiles .XTestGoFiles}}{{.Dir}}{{end}}"
     try:
         proc = subprocess.run(  # noqa: S603,S607 - fixed argv, no shell
             ["go", "list", "-e", "-f", template, *directories],
-            cwd=str(cwd), timeout=min(timeout, 120), capture_output=True,
+            cwd=str(cwd), timeout=max(1.0, min(timeout, 120)), capture_output=True,
             text=True, encoding="utf-8", errors="replace",
         )
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -244,7 +262,7 @@ def _go_buildable_dirs(cwd: Path, directories: list[str], timeout: int) -> set[P
 
 
 def _expand_changed(
-    argv: list[str], check: dict[str, Any], cwd: Path, owned: list[str] | None, timeout: int
+    argv: list[str], check: dict[str, Any], cwd: Path, owned: list[str] | None, timeout: float
 ) -> list[list[str]] | None:
     """The command lines a changed-code check runs, or None when it has nothing to run.
 
@@ -322,13 +340,21 @@ def _run_one(
     timeout = _check_timeout(check, timeout)
     if not changed_scope:
         return _run_argv(name, command, required, argv, cwd, timeout)
+    # One deadline for the whole check: the package lookup and every batch of
+    # files share the check's timeout instead of each getting all of it.
+    deadline = start + timeout
     runs = _expand_changed(argv, check, cwd, owned, timeout)
     if runs is None:
         return CheckResult(name, command, required, "skipped", None,
                            time.monotonic() - start, reason_code="no_changed_files")
     result = None
     for run_argv in runs:
-        result = _run_argv(name, command, required, run_argv, cwd, timeout)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            result = CheckResult(name, command, required, "timeout", None, 0.0,
+                                 reason_code="timeout")
+            break
+        result = _run_argv(name, command, required, run_argv, cwd, remaining)
         if result.status != "passed":
             break
     result.duration_s = time.monotonic() - start
@@ -463,15 +489,15 @@ def resolve_changed_files(repo_root: Path | str, base: str | None = None) -> lis
         if not merge_base or not merge_base.strip():
             continue
         # --relative: paths from repo_root even when it is a subdirectory.
-        diff = _git(root, "diff", "--name-only", "--relative", "-z", merge_base.strip())
+        # --no-renames: a file moved out of a package changes that package
+        # too; with rename detection only its new path would be listed.
+        diff = _git(
+            root, "diff", "--name-only", "--no-renames", "--relative", "-z", merge_base.strip()
+        )
         untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z")
         if diff is None or untracked is None:
             return None
-        files: list[str] = []
-        for path in (diff + untracked).split("\0"):
-            if path and path not in files:
-                files.append(path)
-        return files
+        return list(dict.fromkeys(path for path in (diff + untracked).split("\0") if path))
     return None
 
 

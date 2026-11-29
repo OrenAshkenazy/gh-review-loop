@@ -726,3 +726,105 @@ def test_cli_does_not_look_for_changes_when_no_check_is_scoped(tmp_path, monkeyp
 def test_cli_base_flag_needs_a_value(tmp_path, capsys):
     assert main(["run_profile.py", "o/r", str(tmp_path), "--base"]) == 2
     assert "usage" in capsys.readouterr().err
+
+
+# --- review follow-ups ----------------------------------------------------------
+
+def test_a_file_moved_between_packages_changes_both(tmp_path):
+    # With rename detection git lists only the new path, and the package the
+    # file left, which may no longer build, would not be checked.
+    _git(tmp_path, "init", "-q", "-b", "main")
+    body = "package a\n\n" + "".join(f"func F{i}() {{}}\n" for i in range(20))
+    _touch(tmp_path, "b/keep.go")
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "move.go").write_text(body)
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-q", "-m", "base")
+    _git(tmp_path, "branch", "base")
+    _git(tmp_path, "mv", "a/move.go", "b/move.go")
+    _git(tmp_path, "commit", "-q", "-m", "move")
+    assert sorted(resolve_changed_files(tmp_path, "base")) == ["a/move.go", "b/move.go"]
+
+
+def test_buildable_folders_include_cgo_only_packages(tmp_path, monkeypatch):
+    # `go list` puts a file that imports "C" in CgoFiles, not GoFiles.
+    seen = {}
+
+    def fake_run(argv, **kwargs):
+        seen["argv"] = argv
+        return subprocess.CompletedProcess(argv, 0, stdout=str(tmp_path / "a") + "\n", stderr="")
+
+    monkeypatch.setattr(run_profile_module.subprocess, "run", fake_run)
+    dirs = run_profile_module._go_buildable_dirs(tmp_path, ["./a"], 30)
+    assert dirs == {(tmp_path / "a").resolve()}
+    template = seen["argv"][seen["argv"].index("-f") + 1]
+    assert ".CgoFiles" in template and ".GoFiles" in template and ".TestGoFiles" in template
+
+
+def test_a_changed_module_file_reaches_every_package(tmp_path, no_go_list):
+    _touch(tmp_path, "go.mod", "go.sum", "a/x.go")
+    prof = _profile([
+        {"name": "tests", "command": f"{_RECORD} {{packages}}", "required": True,
+         "scope": "changed"},
+    ])
+    assert run_profile(prof, tmp_path, ["go.sum"]).verification == "passed"
+    assert _args(tmp_path) == ["./..."]
+
+
+def test_a_changed_package_input_that_is_not_go_source_runs_its_package(tmp_path, no_go_list):
+    # An embedded asset, a testdata fixture, a SQL file read at init: none is
+    # a .go file, each changes what its package builds or tests.
+    _touch(tmp_path, "web/server.go", "web/static/banner.txt", "parse/parse.go",
+           "parse/testdata/src/case/case.go", "parse/testdata/in.json")
+    prof = _profile([
+        {"name": "tests", "command": f"{_RECORD} {{packages}}", "required": True,
+         "scope": "changed"},
+    ])
+    run_profile(prof, tmp_path, [
+        "web/static/banner.txt", "parse/testdata/in.json", "parse/testdata/src/case/case.go",
+    ])
+    assert _args(tmp_path) == ["./web", "./parse"]
+
+
+def test_a_deleted_package_input_still_runs_its_package(tmp_path, no_go_list):
+    _touch(tmp_path, "web/server.go")
+    prof = _profile([
+        {"name": "tests", "command": f"{_RECORD} {{packages}}", "required": True,
+         "scope": "changed"},
+    ])
+    run_profile(prof, tmp_path, ["web/static/banner.txt"])  # deleted: //go:embed now fails
+    assert _args(tmp_path) == ["./web"]
+
+
+def test_a_file_with_no_go_package_above_it_starts_no_go_check(tmp_path, no_go_list):
+    _touch(tmp_path, "cmd/tool/main.go", "db/migrations/1_x/up.sql")
+    prof = _profile([
+        {"name": "tests", "command": f"{_RECORD} {{packages}}", "required": True,
+         "scope": "changed"},
+    ])
+    result = run_profile(prof, tmp_path, ["db/migrations/1_x/up.sql"])
+    assert result.checks[0].status == "skipped"
+
+
+def test_overflowing_check_timeout_falls_back_to_the_profile(tmp_path):
+    prof = _profile([
+        {"name": "ok", "command": _OK, "required": True, "timeout_seconds": float("inf")},
+    ])
+    assert run_profile(prof, tmp_path).verification == "passed"
+
+
+def test_batches_share_the_checks_timeout(tmp_path, monkeypatch):
+    # Three batches of 0.8 s under a 1 s limit: the second one is cut off, and
+    # the check does not run for three times its timeout.
+    monkeypatch.setattr(run_profile_module, "_FILES_PER_RUN", 1)
+    _touch(tmp_path, "a.py", "b.py", "c.py")
+    slow = 'python3 -c "import time; time.sleep(0.8)"'
+    prof = _profile([
+        {"name": "lint", "command": f"{slow} {{files}}", "required": True, "scope": "changed",
+         "timeout_seconds": 1},
+    ])
+    result = run_profile(prof, tmp_path, ["a.py", "b.py", "c.py"])
+    assert result.checks[0].status == "timeout"
+    assert result.verification == "failed"
+    assert result.checks[0].duration_s < 1.9
+

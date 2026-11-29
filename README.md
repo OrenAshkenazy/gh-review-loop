@@ -68,7 +68,7 @@ Intersecting across sites is the token sweep's safety property: a candidate has 
 
 </details>
 
-**It won't push red.** Configure a verification profile once — a one-key menu pick on first run, auto-detected from your `pyproject.toml` / `package.json` / `Cargo.toml` / `go.mod`, in every project of a monorepo — and every cycle runs your own tests and linters before the commit goes up. A failed required check flips the run to `verification: failed`. Compare: CodeRabbit's autofix runs a build-verification step and [ships the changes anyway when it fails](https://docs.coderabbit.ai/finishing-touches/autofix).
+**It won't push red.** Configure a verification profile once — a one-key menu pick on first run, auto-detected from your `pyproject.toml` / `package.json` / `Cargo.toml` / `go.mod`, per project in a monorepo — and every cycle runs your own tests and linters before the commit goes up. A failed required check flips the run to `verification: failed`. Compare: CodeRabbit's autofix runs a build-verification step and [ships the changes anyway when it fails](https://docs.coderabbit.ai/finishing-touches/autofix).
 
 **It has a brake, not a timeout.** The cycle cap is a hard count of re-review requests, default 3, and it counts *only the agent's own pings* — a human asking the bot to look again doesn't burn a cycle. That's a bound on rounds, not a "stop when the bot goes quiet for ten minutes" heuristic.
 
@@ -196,9 +196,9 @@ Every saved check is a required gate — a failure flips the verify step to `--v
 
 What detection covers:
 
-- **Every project in the repository.** A nested Go module, a web app beside a Go service, a Python tool in a subfolder: each tracked `go.mod`, `package.json`, `pyproject.toml` or `Cargo.toml` gets its own checks in its own directory. Fixture trees (`testdata`, `fixtures`, `vendor`, `node_modules`, …) are not projects.
-- **Your package manager.** Node scripts run with `yarn`, `pnpm` or `bun` when the lockfile says so. With no `typecheck` script, a `build` that runs `tsc` is used as the type gate.
-- **Changed code only.** For a repository whose full suite is too slow to run between a fix and a push, this preset runs `go test` and `go vet` on the packages the PR changed, ESLint on the files it changed, and a project's suite only when the PR touched that project. It is narrower by design: a change that breaks a package it did not touch is left to CI. When no saved check applies to what changed (a SQL-only PR in a Go repository), the run is recorded as `skipped`, not `passed`.
+- **The projects in the repository.** A nested Go module, a web app beside a Go service, a Python tool in a subfolder: each tracked `go.mod`, `package.json`, `pyproject.toml` or `Cargo.toml` gets its own checks in its own directory. Fixture trees (`testdata`, `fixtures`, `vendor`, `node_modules`, …) are not projects. "All detected" is what detection found, not a promise of the whole repository: it keeps at most twelve projects and says how many it left out, and a root justfile with `test`/`lint` recipes is used instead of per-project detection.
+- **Your package manager.** Node scripts run with `yarn`, `pnpm` or `bun` when `packageManager` or the lockfile says so. With no `typecheck` script, a `build` that runs `tsc` is used as the type gate.
+- **Changed code only.** For a repository whose full suite is too slow to run between a fix and a push, this preset runs `go test` and `go vet` on the packages the PR's changed files belong to, your ESLint script's own options on the files it changed, and a project's suite only when the PR touched that project. It is narrower by design: a change that breaks a package it did not touch is left to CI. When no saved check applies to what changed (a SQL-only PR in a Go repository), the run is recorded as `skipped`, not `passed`.
 - **What your CI runs.** Commands your pull-request workflows run that look like local checks (`scripts/ci/self-test.sh`, `go test ./cmd/guard/`) are listed beside the menu as suggestions. They are saved only if you pick them through **Customize**.
 
 ```json
