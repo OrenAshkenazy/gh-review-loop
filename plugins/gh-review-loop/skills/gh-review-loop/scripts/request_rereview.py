@@ -126,7 +126,7 @@ query($owner:String!, $repo:String!, $number:Int!) {
         }
       }
       comments(last:100) {
-        nodes { author { login } body createdAt }
+        nodes { author { login } body createdAt lastEditedAt }
       }
     }
   }
@@ -915,7 +915,7 @@ def head_already_reviewed(
             continue
         if review.get("state") in ("PENDING", "DISMISSED"):
             continue
-        if review_vendors.refusal_kind(review.get("body")):
+        if review_vendors.review_refusal_kind(review.get("body")):
             # The reviewer declined: the head was answered, not reviewed.
             continue
         if _review_commit(review) == head:
@@ -1140,7 +1140,8 @@ def request_state(
     # head stays unreviewed and a new request may be posted once the user has
     # restored the quota.
     completed_head = any(
-        _review_commit(review) == head and not review_vendors.refusal_kind(review.get("body"))
+        _review_commit(review) == head
+        and not review_vendors.review_refusal_kind(review.get("body"))
         for review in covering
     )
 

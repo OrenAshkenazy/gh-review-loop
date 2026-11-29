@@ -140,3 +140,15 @@ def test_a_comment_is_as_new_as_its_last_edit():
     assert review_vendors.comment_posted_at({"createdAt": "2026-11-26T14:30:56Z"}) == "2026-11-26T14:30:56Z"
     assert review_vendors.comment_posted_at({}) == ""
 
+
+def test_a_review_body_is_a_refusal_only_when_it_is_the_notice_itself():
+    assert review_vendors.review_refusal_kind(COPILOT_QUOTA_REFUSAL) == review_vendors.REFUSAL_QUOTA
+    # A review that reviews can mention a sunset in passing; it is not a notice.
+    long_review = (
+        "Nothing blocking. The legacy export endpoint has been sunset, so the fallback "
+        "branch is dead code and can go in a follow-up.\n\n" + "Details of the change. " * 30
+    )
+    assert review_vendors.refusal_kind(long_review) == review_vendors.REFUSAL_WITHDRAWN
+    assert review_vendors.review_refusal_kind(long_review) is None
+    assert review_vendors.review_refusal_kind(None) is None
+
