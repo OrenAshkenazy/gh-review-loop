@@ -3554,6 +3554,40 @@ class TestWaitStopsOnRefusal:
         assert "usage limits" in chunk["reason"]
         assert chunk["url"].endswith("#issuecomment-9")
 
+    def test_chunked_wait_reports_copilots_refusal_review(self, tmp_path, monkeypatch):
+        """Copilot declines in a review of the head. Read as an ordinary head
+        review it ends the wait as ``ready`` with nothing to act on."""
+        copilot = "copilot-pull-request-reviewer"
+        refusing = {
+            "headRefOid": "d7efa49000",
+            "comments": {"nodes": []},
+            "reviewThreads": {"nodes": []},
+            "reviews": {"nodes": [{
+                "author": {"login": copilot},
+                "state": "COMMENTED",
+                "submittedAt": "2026-08-04T12:46:06Z",
+                "commit": {"oid": "d7efa49000"},
+                "url": "https://github.com/o/r/pull/5#pullrequestreview-9",
+                "body": (
+                    "Copilot was unable to review this pull request because the user who "
+                    "requested the review has insufficient remaining quota."
+                ),
+            }]},
+        }
+        monkeypatch.setenv("GGRL_STATE_DIR", str(tmp_path))
+        monkeypatch.setattr(fgt, "fetch_threads", lambda pr: refusing)
+        monkeypatch.setattr("fetch_gemini_threads.time.sleep", lambda _s: None)
+
+        chunk = fgt.run_wait_chunk(
+            self.PR, copilot, timeout_seconds=900, interval_seconds=1, quiet_seconds=45,
+            after_iso=self.AFTER, chunk_seconds=60,
+        )
+
+        assert chunk["status"] == "refused"
+        assert chunk["kind"] == fgt.REFUSAL_QUOTA
+        assert chunk["source"] == "review"
+        assert chunk["url"].endswith("#pullrequestreview-9")
+
     def test_blocking_wait_raises_instead_of_burning_the_timeout(self, tmp_path, monkeypatch):
         monkeypatch.setenv("GGRL_STATE_DIR", str(tmp_path))
         monkeypatch.setattr(fgt, "fetch_threads", lambda pr: self._refusing_pr())

@@ -97,3 +97,46 @@ def test_comment_vendors_default_to_the_comment_trigger_kind():
 
 def test_adding_copilot_did_not_change_the_suggested_vendor():
     assert review_vendors.SUGGESTED_VENDOR is review_vendors.CODEX
+
+
+# Verbatim: what Copilot submits as its review when the requester has no quota left.
+COPILOT_QUOTA_REFUSAL = (
+    "Copilot was unable to review this pull request because the user who requested "
+    "the review has insufficient remaining quota."
+)
+
+
+def test_copilots_quota_review_is_a_recoverable_refusal():
+    assert review_vendors.refusal_kind(COPILOT_QUOTA_REFUSAL) == review_vendors.REFUSAL_QUOTA
+
+
+def test_refusal_kinds_cover_the_known_wordings():
+    assert review_vendors.refusal_kind(
+        "You have reached your Codex usage limits for code reviews."
+    ) == review_vendors.REFUSAL_QUOTA
+    assert review_vendors.refusal_kind(
+        "The consumer version of Gemini Code Assist on GitHub has been sunset."
+    ) == review_vendors.REFUSAL_WITHDRAWN
+
+
+def test_a_review_that_reviews_is_not_a_refusal():
+    for body in (
+        "Copilot reviewed 3 out of 3 changed files in this pull request and generated 2 comments.",
+        "Copilot wasn't able to review any files in this pull request.",  # nothing reviewable, not a quota
+        "This handler is unable to review the quota header before retrying; add a guard.",
+        "",
+        None,
+    ):
+        assert review_vendors.refusal_kind(body) is None, body
+
+
+def test_a_comment_is_as_new_as_its_last_edit():
+    assert review_vendors.comment_posted_at(
+        {"createdAt": "2026-11-26T14:30:56Z", "lastEditedAt": "2026-11-26T15:31:57Z"}
+    ) == "2026-11-26T15:31:57Z"
+    assert review_vendors.comment_posted_at(
+        {"createdAt": "2026-11-26T14:30:56Z", "lastEditedAt": None}
+    ) == "2026-11-26T14:30:56Z"
+    assert review_vendors.comment_posted_at({"createdAt": "2026-11-26T14:30:56Z"}) == "2026-11-26T14:30:56Z"
+    assert review_vendors.comment_posted_at({}) == ""
+

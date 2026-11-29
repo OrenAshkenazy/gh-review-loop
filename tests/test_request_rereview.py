@@ -1018,6 +1018,70 @@ def _at(iso):
 OLD_REVIEW = (COPILOT_LOGIN, "COMMENTED", T_FIRST_REVIEW, "f4a55e3000")
 
 
+QUOTA_REFUSAL = (
+    "Copilot was unable to review this pull request because the user who requested "
+    "the review has insufficient remaining quota."
+)
+
+
+def _refusing_runner(head, events):
+    """Copilot answered the request for ``head`` with its quota refusal."""
+    reviews = _rest_reviews([OLD_REVIEW, (COPILOT_LOGIN, "COMMENTED", "2026-10-07T16:30:40Z", head)])
+    reviews[-1]["body"] = QUOTA_REFUSAL
+    return _state_runner(_gql_pr(head), events=events, review_pages=[reviews])
+
+
+def test_a_quota_refusal_does_not_stand_for_the_head():
+    """It answers its request, so nothing is pending; it reviewed nothing, so
+    the head is not covered and a new request can be posted once the user has
+    restored the quota. As COMPLETED_HEAD the retry would be refused forever."""
+    state = request_rereview.request_state(
+        "acme/widget", 159, review_vendors.COPILOT,
+        runner=_refusing_runner(
+            "d7efa49000", [("agent", "2026-10-07T15:40:00Z"), ("agent", "2026-10-07T16:30:00Z")]
+        ),
+        now=_at("2026-10-07T18:00:00Z"),
+    )
+
+    assert state["state"] == "ABSENT"
+    assert state["pending_since"] is None
+
+
+def test_a_real_review_after_the_refusal_stands_for_the_head():
+    reviews = _rest_reviews([
+        (COPILOT_LOGIN, "COMMENTED", "2026-10-07T16:30:40Z", "d7efa49000"),
+        (COPILOT_LOGIN, "COMMENTED", "2026-10-07T17:10:00Z", "d7efa49000"),
+    ])
+    reviews[0]["body"] = QUOTA_REFUSAL
+    reviews[1]["body"] = "## Copilot review overview"
+    state = request_rereview.request_state(
+        "acme/widget", 159, review_vendors.COPILOT,
+        runner=_state_runner(
+            _gql_pr("d7efa49000"), review_pages=[reviews],
+            events=[("agent", "2026-10-07T16:30:00Z"), ("agent", "2026-10-07T17:05:00Z")],
+        ),
+        now=_at("2026-10-07T18:00:00Z"),
+    )
+
+    assert state["state"] == "COMPLETED_HEAD"
+
+
+def test_a_refusing_head_review_is_not_an_already_reviewed_head_for_comment_vendors(monkeypatch):
+    refusal = {"user": {"login": "claude[bot]"}, "state": "COMMENTED",
+               "submitted_at": "2026-10-07T16:30:40Z", "commit_id": "d7efa49000",
+               "body": "You have reached your usage limits for code review."}
+    monkeypatch.setattr(request_rereview, "_all_reviews", lambda *a, **k: [refusal])
+    assert request_rereview.head_already_reviewed(
+        "acme/widget", 159, review_vendors.CLAUDE, head="d7efa49000"
+    ) is None
+
+    reviewed = dict(refusal, body="No issues found.")
+    monkeypatch.setattr(request_rereview, "_all_reviews", lambda *a, **k: [reviewed])
+    assert request_rereview.head_already_reviewed(
+        "acme/widget", 159, review_vendors.CLAUDE, head="d7efa49000"
+    ) == "d7efa49000"
+
+
 class TestRequestState:
     def test_a_withdrawn_request_does_not_claim_the_replacements_review(self):
         """Stale A withdrawn, replacement B posted, review in B's second: the

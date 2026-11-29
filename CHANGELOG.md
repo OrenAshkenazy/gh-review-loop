@@ -106,6 +106,45 @@ All notable changes to this project will be documented in this file. The format 
 
 ### Fixed
 
+- **Copilot's quota refusal is read as a refusal.** Copilot answers a request
+  it has no quota for with a review of the head ("Copilot was unable to
+  review this pull request because the user who requested the review has
+  insufficient remaining quota"), not a comment. As an ordinary head review
+  it ended the wait as `ready`, left the fetch at `overview_unparseable`, and
+  made `request_rereview.py` answer `already_reviewed_head` for a head nobody
+  reviewed. The wait now stops on it with the quota block
+  (`status: refused`, `source: review`), the fetch reports
+  `cleanBlockedBy: reviewer_refused` with `reviewerOverview.refusal`, and the
+  refusal no longer stands for the head, so a request posted after the quota
+  is restored goes through. Measured on 633 Copilot reviews from three
+  repositories: 630 were this refusal and are recognized, the other three
+  (excluded files, a runner timeout) are not misread, and none of the 294
+  other reviews and 980 comments on the same pull requests is.
+- **Claude summaries without the marker or the `**Verdict:**` label.** A CI
+  job's summary was recognized only by `<!-- review:complete -->` (or the
+  hosted markers) and its count only on a `**Verdict:**` line. Summaries that
+  end on a bare tally (`**0 Critical, 1 Warning, 2 Suggestions** — Comment`),
+  carry the job's own marker (`<!-- claude-…-review-… -->`), or open with "No
+  issues found" were not reviews at all: the reviewer was not offered in
+  discovery and a reviewed head stayed `no_review_for_head`. They are read
+  now; the clean opening only from the selected reviewer. On the last 100
+  merged pull requests of two repositories whose jobs write this way,
+  recognized summaries went from 0 of 212 to 209 and from 0 of 96 to 96.
+- **A summary that only counts its findings is checked against the inline
+  threads.** A job with an inline-comment tool posts each finding on its line
+  and the tally in the summary. The threads the reviewer opened in that
+  review round now account for the count, so the overview is complete and
+  the clean gate reads their live state, instead of `overview_unparseable`
+  on every such review.
+- **A sticky summary is as new as its last edit.** A job that keeps one
+  summary comment per pull request and rewrites it on every push left
+  `createdAt` at the first run, so the summary never covered a later head.
+  Summary comments are dated by `lastEditedAt`, a rewritten summary's
+  findings get new ids, and one rewritten with no trigger before the edit
+  counts as two unasked reviews for `reviews_on_push`.
+- **Inline findings that open with a bold grade are graded.** `**Warning**:
+  …`, `**Suggestion:** …` and `⛔ **Critical: …**` now carry their severity,
+  so ordering and `--min-severity` apply to them.
 - **state.json writes are serialized and atomic.** Every writer now goes
   through `loop_state.mutate_sticky_state`, which reads, applies and writes
   under one file-wide `state.lock`. state.json is rewritten whole, so two

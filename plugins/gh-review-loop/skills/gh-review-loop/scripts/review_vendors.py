@@ -240,8 +240,20 @@ def unbind_all() -> None:
 # "Claude Code is working…" tracking comment is deliberately not one.
 CLAUDE_SUMMARY_SIGNAL_RE = re.compile(
     r"<!--\s*bhrv:|<!--\s*bughunter|<!--\s*review:complete\s*-->"
+    # A marker a CI job stamps on its own summary
+    # (``<!-- claude-schema-review-summary -->``).
+    r"|<!--\s*claude[\w-]*review[\w-]*\s*-->"
     r"|Checked for bugs and CLAUDE\.md compliance"
     r"|Code review found no issues",
+    re.IGNORECASE,
+)
+# The verdict line a review skill ends on when it writes no marker: a count of
+# findings per grade, critical before warning, with or without bold around the
+# numbers or the words ("**0 Critical, 1 Warning, 2 Suggestions** — Comment",
+# "**0** Critical | **3** Warnings"). Two grades in that order on one line is
+# a review's tally, not a sentence that happens to mention a warning.
+SUMMARY_TALLY_LINE_RE = re.compile(
+    r"\b\d+[*_`]*[ \t]+[*_`]*criticals?\b[^\n]{0,40}?\b\d+[*_`]*[ \t]+[*_`]*warnings?\b",
     re.IGNORECASE,
 )
 # A comment the action posts while it is still running: never a verdict.
@@ -251,12 +263,76 @@ CLAUDE_IN_PROGRESS_RE = re.compile(r"Claude Code is working", re.IGNORECASE)
 CODEX_SUMMARY_SIGNAL_RE = re.compile(r"<!--\s*codex-review-receipt:", re.IGNORECASE)
 
 
-def summary_review_vendor(body: str | None) -> ReviewVendor | None:
-    """The vendor whose finished review summary ``body`` is, else None."""
+# A clean pass with no marker and no tally: the summary's opening line says
+# so ("No issues found. …", "**Code Review Complete**: ✅ No issues found").
+# Any bot can open a comment that way, so this identifies a review only for a
+# login already selected as the reviewer, never for discovery.
+SUMMARY_CLEAN_OPENING_RE = re.compile(r"\A\s*[^\n]{0,60}\bno issues found\b", re.IGNORECASE)
+
+
+def summary_review_vendor(body: str | None, *, selected: bool = False) -> ReviewVendor | None:
+    """The vendor whose finished review summary ``body`` is, else None.
+
+    ``selected`` says the comment's author is already the chosen reviewer:
+    its comments are then also read by their opening line
+    (``SUMMARY_CLEAN_OPENING_RE``), which is too common a phrase to name a
+    reviewer by.
+    """
     if not isinstance(body, str) or CLAUDE_IN_PROGRESS_RE.search(body):
         return None
-    if CLAUDE_SUMMARY_SIGNAL_RE.search(body):
+    if CLAUDE_SUMMARY_SIGNAL_RE.search(body) or SUMMARY_TALLY_LINE_RE.search(body):
+        return CLAUDE
+    if selected and not CODEX_SUMMARY_SIGNAL_RE.search(body) and SUMMARY_CLEAN_OPENING_RE.search(body):
         return CLAUDE
     if CODEX_SUMMARY_SIGNAL_RE.search(body):
         return CODEX
     return None
+
+
+# A reviewer can decline outright — quota exhausted, service withdrawn. The
+# patterns are deliberately narrow so a review that merely discusses rate
+# limiting is not mistaken for a refusal. The two kinds differ in what the
+# user can do about it: a quota cap is recoverable (upgrade the account or add
+# credits, then ask again), a withdrawn service is not.
+REFUSAL_QUOTA = "quota_exhausted"
+REFUSAL_WITHDRAWN = "withdrawn"
+
+REVIEWER_REFUSAL_RES = (
+    (REFUSAL_QUOTA, re.compile(r"reached your\b.{0,60}\blimits?\b", re.IGNORECASE | re.DOTALL)),
+    (REFUSAL_QUOTA, re.compile(r"usage limits?\b.{0,40}\bcode review", re.IGNORECASE | re.DOTALL)),
+    # Copilot answers a request it has no quota for with a review, not a
+    # comment: "Copilot was unable to review this pull request because the
+    # user who requested the review has insufficient remaining quota."
+    (
+        REFUSAL_QUOTA,
+        re.compile(
+            r"\bwas unable to review this pull request\b.{0,200}"
+            r"\b(?:quota|usage limits?|premium requests?)\b",
+            re.IGNORECASE | re.DOTALL,
+        ),
+    ),
+    (REFUSAL_WITHDRAWN, re.compile(r"\bhas been sunset\b", re.IGNORECASE)),
+    (
+        REFUSAL_WITHDRAWN,
+        re.compile(r"review\w*\b.{0,40}\bno longer (available|supported)\b", re.IGNORECASE | re.DOTALL),
+    ),
+)
+
+
+def comment_posted_at(comment: dict) -> str:
+    """When a PR comment last said what it says now: its edit time, else its creation.
+
+    A job that keeps one sticky summary and rewrites it on every push leaves
+    ``createdAt`` at the first run; the review it holds is as new as the edit.
+    """
+    created = comment.get("createdAt") or ""
+    edited = comment.get("lastEditedAt") or ""
+    return max(created, edited)
+
+
+def refusal_kind(body: str | None) -> str | None:
+    """``REFUSAL_QUOTA`` or ``REFUSAL_WITHDRAWN`` when ``body`` declines to review, else None."""
+    if not isinstance(body, str):
+        return None
+    return next((kind for kind, pattern in REVIEWER_REFUSAL_RES if pattern.search(body)), None)
+
