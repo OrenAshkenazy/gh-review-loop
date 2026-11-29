@@ -915,6 +915,9 @@ def head_already_reviewed(
             continue
         if review.get("state") in ("PENDING", "DISMISSED"):
             continue
+        if review_vendors.refusal_kind(review.get("body")):
+            # The reviewer declined: the head was answered, not reviewed.
+            continue
         if _review_commit(review) == head:
             return head
     return None
@@ -962,26 +965,41 @@ def summary_review_state(
     """
     arrived, evidenced = reviewer_resolver.head_arrival(pull_request)
     trigger = _trigger_re(vendor.mention)
+    def own(comment: dict[str, Any]) -> bool:
+        return _same_review_author((comment.get("author") or {}).get("login"), login)
+
+    def posted_at(comment: dict[str, Any]) -> str:
+        # The reviewer's summary is as new as its last edit: a job that keeps
+        # one sticky comment rewrites it on every push. Anyone else's comment
+        # (a trigger) happened when it was created.
+        if own(comment):
+            return review_vendors.comment_posted_at(comment)
+        return comment.get("createdAt") or ""
+
     comments = sorted(
         (c for c in (pull_request.get("comments") or {}).get("nodes") or [] if isinstance(c, dict)),
-        key=lambda c: c.get("createdAt") or "",
+        key=posted_at,
     )
     covers_head, push_reviewed, unprompted, prompted, seen = False, False, 0, False, 0
     for comment in comments:
         body = comment.get("body") or ""
-        if _same_review_author((comment.get("author") or {}).get("login"), login):
-            if review_vendors.summary_review_vendor(body) is not vendor:
+        if own(comment):
+            if review_vendors.summary_review_vendor(body, selected=True) is not vendor:
                 if not review_vendors.CLAUDE_IN_PROGRESS_RE.search(body):
                     prompted = False
                 continue
-            unprompted += 0 if prompted else 1
+            # An edited summary held an earlier review before this one: two
+            # arrivals in one comment, both unasked when no trigger precedes
+            # the edit.
+            rewritten = posted_at(comment) != (comment.get("createdAt") or "")
+            unprompted += 0 if prompted else (2 if rewritten else 1)
             # Only a push-evidenced arrival can show a summary covers the
             # head: with no check on the head, ``arrived`` is the commit time,
             # and a receipt for the previous head posted between the commit
             # and its push would read as covering it (Codex, PR #123).
-            if evidenced and not covers_head and (comment.get("createdAt") or "") >= arrived:
+            if evidenced and not covers_head and posted_at(comment) >= arrived:
                 covers_head = True
-                push_reviewed = not prompted and seen > 0
+                push_reviewed = not prompted and (seen > 0 or rewritten)
             seen += 1
             prompted = False
         elif trigger.search(body):
@@ -1117,7 +1135,14 @@ def request_state(
     # head nor answers a request (pairing below).
     completed = [review for review in vendor_reviews if review.get("state") != "PENDING"]
     covering = [review for review in completed if review.get("state") != "DISMISSED"]
-    completed_head = any(_review_commit(review) == head for review in covering)
+    # A review that declines to review (Copilot out of quota) answers its
+    # request, so it still pairs with it below, but it reviewed nothing: the
+    # head stays unreviewed and a new request may be posted once the user has
+    # restored the quota.
+    completed_head = any(
+        _review_commit(review) == head and not review_vendors.refusal_kind(review.get("body"))
+        for review in covering
+    )
 
     requests = (pull.get("reviewRequests") or {}).get("nodes") or []
     listed = any(

@@ -1284,3 +1284,274 @@ def test_a_vendor_without_a_login_or_an_unknown_vendor_is_an_argument_error(caps
         "--repo", "acme/widget", "--pr", "1", "--reviewer-login", "github-actions", "--reviewer-vendor", "nope",
     ]) == 2
     assert "unknown reviewer vendor" in capsys.readouterr().err
+
+
+# --- summaries without the marker or the Verdict label -------------------------
+#
+# Recorded 2026-11-29 from two CI jobs running Claude Code's code-review skill
+# as github-actions[bot], prose shortened and names replaced. Neither job ends
+# its summary with ``<!-- review:complete -->`` or labels its verdict line, and
+# one posts each finding inline and only the tally in the summary.
+
+TALLY_SUMMARIES = [
+    ("**0 Critical, 0 Warnings, 0 Suggestions** — Approve\n\nThe change is well tested.", 0),
+    ("**0 Critical, 0 Warnings, 0 Suggestions** — ✅ Approve", 0),
+    ("**Review Complete: 0 Critical, 0 Warnings, 0 Suggestions**\n\nNothing to add.", 0),
+    ("**Code Review Complete**: 0 critical, 0 warnings, 0 suggestions — APPROVE", 0),
+    ("**0** Critical, **0** Warnings, **0** Suggestions — ✅ **Approve**", 0),
+    ("No issues found (0 Critical, 0 Warnings, 0 Suggestions) — approve\n", 0),
+    ("0 critical, 0 warnings, 1 suggestion — comment\n", 1),
+    ("**Code Review Summary**: 0 critical, 2 warnings, 0 suggestions — **comment**", 2),
+    ("**0 Critical** | **3 Warnings** | **0 Suggestions**\n\n**Verdict**: Comment", 3),
+    ("**Review Complete: 0 critical, 1 warning, 0 suggestions**\n\nVerdict: **Comment**", 1),
+    ("<!-- claude-schema-review-summary -->\n\n**Schema Review: 1 Critical, 0 Warnings, "
+     "0 Suggestions**", 1),
+]
+
+
+@pytest.mark.parametrize(("body", "count"), TALLY_SUMMARIES)
+def test_a_tally_line_names_a_review_summary_and_its_count(body, count):
+    assert review_vendors.summary_review_vendor(body) is review_vendors.CLAUDE
+    assert fgt.summary_verdict_tally(body) == count
+    parsed = parse_summary_comment(body)
+    assert parsed["declared_findings"] == count
+    # Zero counted is a clean review; more than the summary lists is not
+    # complete until the findings are found (inline, see below).
+    assert parsed["complete"] is (count == 0)
+    assert parsed["open_findings"] == (0 if count == 0 else None)
+
+
+@pytest.mark.parametrize("body", [
+    "The build reported 0 critical vulnerabilities.",
+    "## CVE gate: WOULD BLOCK\n\n| image | critical | high |\n| api | 0 | 2 |",
+    "Coverage: 3 warnings in the log, see the run.",
+    "1 warning, 0 critical",  # not a review's order
+])
+def test_prose_that_mentions_a_grade_is_not_a_review_summary(body):
+    assert review_vendors.summary_review_vendor(body) is None
+    assert parse_summary_comment(body) is None
+
+
+def test_a_jobs_own_review_marker_names_a_review_summary():
+    body = "<!-- claude-schema-review-summary -->\n\nNo schema changes — nothing to review."
+    assert review_vendors.summary_review_vendor(body) is review_vendors.CLAUDE
+    parsed = parse_summary_comment(body)
+    assert parsed["approving"] is True
+    assert parsed["open_findings"] == 0 and parsed["complete"] is True
+
+
+def test_a_labelled_verdict_line_still_wins_over_a_tally_elsewhere():
+    body = (
+        "Earlier run: 0 Critical, 5 Warnings, 0 Suggestions.\n\n"
+        "**Verdict:** 0 Critical, 1 Warning, 0 Suggestions — Comment\n<!-- review:complete -->"
+    )
+    assert fgt.summary_verdict_tally(body) == 1
+
+
+def test_an_unlabelled_tally_line_can_approve():
+    assert fgt.summary_approves("**0 Critical, 0 Warnings, 0 Suggestions** — Approve") is True
+    assert fgt.summary_approves("**0 Critical, 2 Warnings, 0 Suggestions** — Comment") is False
+    assert fgt.summary_approves("1 Critical, 0 Warnings, 0 Suggestions — do not approve") is False
+
+
+@pytest.mark.parametrize("body", [
+    "No issues found. The change is well covered by tests.",
+    "**No issues found**\n\nThis PR adds text blocks to dashboards.",
+    "**Code Review Complete**: ✅ No issues found\n\nThis PR implements CSV export.",
+])
+def test_a_clean_opening_is_a_review_only_from_the_selected_reviewer(body):
+    # Any bot can open a comment with "No issues found": it does not name a
+    # reviewer in discovery, but the chosen reviewer's own comment is its review.
+    assert review_vendors.summary_review_vendor(body) is None
+    assert review_vendors.summary_review_vendor(body, selected=True) is review_vendors.CLAUDE
+    parsed = parse_summary_comment(body)
+    assert parsed["approving"] is True and parsed["open_findings"] == 0
+
+
+def test_a_clean_opening_deep_in_a_comment_is_not_a_review():
+    body = "Deploy preview is ready.\n\n" + "x" * 80 + "\n\nLighthouse: no issues found."
+    assert review_vendors.summary_review_vendor(body, selected=True) is None
+
+
+def test_discovery_offers_the_ci_job_from_a_tally_only_summary():
+    pull = _pr(comments=[_comment(
+        "**0 Critical, 0 Warnings, 0 Suggestions** — Approve", "2026-11-29T10:00:00Z",
+        author="github-actions",
+    )])
+    candidates = reviewer_resolver.discover_candidates(pull, self_login=None)
+    assert [(c.login, c.vendor) for c in candidates] == [("github-actions", "claude")]
+
+
+# --- inline grades and the summary's count --------------------------------------
+
+@pytest.mark.parametrize(("body", "severity"), [
+    ("**Warning**: Label should use Title Case per the style guide.", "medium"),
+    ("**Suggestion:** This comment could be shortened.", "low"),
+    ("⛔ **Critical: This migration would run out of order.**\n\nTimestamp is behind main.", "critical"),
+    ("⚠️ **Warning: Suspicious timestamp ending**", "medium"),
+    ("**Nit**: trailing space", "low"),
+])
+def test_an_inline_comment_that_opens_with_its_grade_is_graded(body, severity):
+    assert severity_in_text(body) == severity
+    assert thread_severity({"comments": [{"body": body}]}) == severity
+
+
+@pytest.mark.parametrize("body", [
+    "**Low** risk of regression here.",       # no colon: rates nothing
+    "**Note**: unrelated to this change.",      # not a grade
+    "Consider this. **Warning**: later in the text.",
+])
+def test_bold_text_that_is_not_a_leading_grade_stays_ungraded(body):
+    assert severity_in_text(body) == "unknown"
+
+
+def _inline(thread_id, discussion_id, created_at, body="**Warning**: fix the label", resolved=False):
+    thread = _thread(thread_id, discussion_id, body, author="github-actions")
+    thread["isResolved"] = resolved
+    thread["comments"]["nodes"][0]["createdAt"] = created_at
+    return thread
+
+
+@pytest.fixture
+def ci_reviewer():
+    review_vendors.bind_login("github-actions", "claude")
+    yield "github-actions"
+    review_vendors.unbind_all()
+
+
+def test_inline_threads_account_for_the_findings_a_summary_only_counts(ci_reviewer):
+    """The job posts each finding on its line and the tally in the summary:
+    two warnings counted, two threads opened in this round."""
+    pull = _pr(
+        comments=[_comment("**Code Review Summary**: 0 critical, 2 warnings, 0 suggestions — comment",
+                           "2026-11-29T10:05:00Z", author=ci_reviewer)],
+        threads=[_inline("T1", 11, "2026-11-29T10:04:10Z", resolved=True),
+                 _inline("T2", 12, "2026-11-29T10:04:20Z", resolved=True)],
+        head=NEW_HEAD, committed="2026-11-29T10:00:00Z",
+    )
+    overview = reviewer_overview_for(pull, ci_reviewer)
+
+    assert overview["complete"] is True
+    assert overview["open_findings"] == 2
+    assert overview["finding_ids"] == ["11", "12"]
+    # Both threads are on the PR and resolved: the count is accounted for.
+    assert clean_blocked_by([], overview, head_review_vendor=True,
+                            known_thread_ids={"11", "12"}) is None
+
+
+def test_a_count_with_too_few_inline_threads_stays_unread(ci_reviewer):
+    pull = _pr(
+        comments=[_comment("0 critical, 2 warnings, 0 suggestions — comment",
+                           "2026-11-29T10:05:00Z", author=ci_reviewer)],
+        threads=[_inline("T1", 11, "2026-11-29T10:04:10Z")],
+        head=NEW_HEAD, committed="2026-11-29T10:00:00Z",
+    )
+    overview = reviewer_overview_for(pull, ci_reviewer)
+
+    assert overview["complete"] is False
+    assert clean_blocked_by([], overview, head_review_vendor=True,
+                            known_thread_ids={"11"}) == "overview_unparseable"
+
+
+def test_threads_of_an_earlier_round_do_not_account_for_this_rounds_count(ci_reviewer):
+    pull = _pr(
+        comments=[
+            _comment("0 critical, 1 warning, 0 suggestions — comment",
+                     "2026-11-29T09:05:00Z", author=ci_reviewer, comment_id="IC_old"),
+            _comment("0 critical, 1 warning, 0 suggestions — comment",
+                     "2026-11-29T10:05:00Z", author=ci_reviewer, comment_id="IC_new"),
+        ],
+        threads=[_inline("T1", 11, "2026-11-29T09:04:00Z")],  # the first round's
+        head=NEW_HEAD, committed="2026-11-29T10:00:00Z",
+    )
+    assert reviewer_overview_for(pull, ci_reviewer)["complete"] is False
+
+
+def test_someone_elses_thread_does_not_account_for_the_count(ci_reviewer):
+    human = _inline("T1", 11, "2026-11-29T10:04:10Z")
+    human["comments"]["nodes"][0]["author"] = {"login": "a-maintainer", "__typename": "User"}
+    pull = _pr(
+        comments=[_comment("0 critical, 1 warning, 0 suggestions — comment",
+                           "2026-11-29T10:05:00Z", author=ci_reviewer)],
+        threads=[human], head=NEW_HEAD, committed="2026-11-29T10:00:00Z",
+    )
+    assert reviewer_overview_for(pull, ci_reviewer)["complete"] is False
+
+
+# --- a sticky summary, rewritten on every push ----------------------------------
+
+STICKY_CLEAN = "<!-- claude-schema-review-summary -->\n\n**0 Critical, 0 Warnings, 0 Suggestions** — Approve"
+
+
+def _sticky(body, created_at, edited_at, comment_id="IC_sticky"):
+    return {**_comment(body, created_at, author="github-actions", comment_id=comment_id),
+            "lastEditedAt": edited_at}
+
+
+def test_an_edited_summary_is_as_new_as_its_edit(ci_reviewer):
+    """One comment, created on the first push and rewritten on the second:
+    by its creation time it would never cover the new head."""
+    pull = _pr(
+        comments=[_sticky(STICKY_CLEAN, "2026-11-26T14:30:56Z", "2026-11-26T15:31:57Z")],
+        head=NEW_HEAD, committed="2026-11-26T15:29:09Z",
+    )
+    overview = reviewer_overview_for(pull, ci_reviewer)
+
+    assert overview["covers_head"] is True
+    assert overview["submitted_at"] == "2026-11-26T15:31:57Z"
+    assert clean_blocked_by([], overview, head_review_vendor=True) is None
+
+
+def test_an_unedited_summary_of_the_previous_head_still_does_not_cover_the_new_one(ci_reviewer):
+    pull = _pr(
+        comments=[_sticky(STICKY_CLEAN, "2026-11-26T14:30:56Z", None)],
+        head=NEW_HEAD, committed="2026-11-26T15:29:09Z",
+    )
+    overview = reviewer_overview_for(pull, ci_reviewer)
+    assert overview["covers_head"] is False
+    assert clean_blocked_by([], overview, head_review_vendor=True) == "no_review_for_head"
+
+
+def test_an_edit_ends_a_wait_anchored_after_the_comments_creation(ci_reviewer):
+    pull = _pr(comments=[_sticky(STICKY_CLEAN, "2026-11-26T14:30:56Z", "2026-11-26T15:31:57Z")])
+    assert review_activity_fingerprint(pull, ci_reviewer, after_iso="2026-11-26T15:30:00Z")
+    assert review_activity_fingerprint(pull, ci_reviewer, after_iso="2026-11-26T15:32:00Z") is None
+
+
+def test_a_rewritten_summarys_findings_are_not_the_previous_pushs(ci_reviewer):
+    finding = (
+        "<!-- claude-schema-review-summary -->\n\n"
+        "`db/1_a/up.sql:3` — **Warning:** takes a lock without a timeout.\n\n"
+        "**0 Critical, 1 Warning, 0 Suggestions** — Comment"
+    )
+    first = _pr(comments=[_sticky(finding, "2026-11-26T14:30:56Z", None)])
+    second = _pr(comments=[_sticky(finding, "2026-11-26T14:30:56Z", "2026-11-26T15:31:57Z")])
+    (before,), (after,) = summary_comment_findings(first, ci_reviewer), summary_comment_findings(second, ci_reviewer)
+    assert before["id"] != after["id"]
+    assert before["reviewerSeverity"] == after["reviewerSeverity"] == "medium"
+
+
+def test_a_rewritten_summary_covering_the_head_is_not_pinged(monkeypatch, capsys):
+    sticky = _sticky(STICKY_CLEAN, "2026-01-05T11:00:00Z", "2026-01-05T12:02:11Z")
+    posted = _ci_request(monkeypatch, [sticky])
+
+    assert request_rereview.main(CI_ARGS) == 0
+
+    assert json.loads(capsys.readouterr().out)["status"] == "already_reviewed_head"
+    assert posted == []
+
+
+def test_a_summary_rewritten_unasked_shows_the_repository_reviews_every_push():
+    """Created by one run and rewritten by another with no trigger between:
+    two unasked reviews, so a ping would only start a second run."""
+    sticky = _sticky(STICKY_CLEAN, "2026-01-05T11:00:00Z", "2026-01-05T11:40:00Z")
+    pull = _pr(comments=[sticky], head=NEW_HEAD, committed="2026-01-05T12:00:24Z", checks=CHECKS)
+    state = request_rereview.summary_review_state(pull, review_vendors.CLAUDE, login="github-actions")
+    assert state["reviews_on_push"] is True
+    assert state["covers_head"] is False  # the rewrite predates this head
+
+    asked = _pr(comments=[sticky, _ping("2026-01-05T11:30:00Z", "IC_ping")],
+                head=NEW_HEAD, committed="2026-01-05T12:00:24Z", checks=CHECKS)
+    state = request_rereview.summary_review_state(asked, review_vendors.CLAUDE, login="github-actions")
+    assert state["reviews_on_push"] is False  # the rewrite answered a ping
+

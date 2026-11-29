@@ -6,6 +6,7 @@ prose shortened."""
 from __future__ import annotations
 
 import cluster_findings
+import fetch_gemini_threads as fgt
 from fetch_gemini_threads import (
     annotate_reviewer_severity,
     clean_blocked_by,
@@ -532,3 +533,81 @@ def test_absolute_discussion_links_are_parsed_too():
     assert [(f["severity"], f["discussion_id"]) for f in parsed["findings"]] == [
         ("high", "4298740956"), ("medium", "4298740999"),
     ]
+
+
+# --- Copilot declines: a review that reviewed nothing ----------------------------
+
+# Verbatim: what Copilot submits when the requester has no quota left.
+QUOTA_REFUSAL = (
+    "Copilot was unable to review this pull request because the user who requested "
+    "the review has insufficient remaining quota."
+)
+
+
+def _refused_pr(head="d7efa49000"):
+    """An overview of the first head, then a refusal answering the request for d7efa49."""
+    return _pr(
+        _review(OVERVIEW, "2026-10-07T15:46:14Z", commit="f4a55e3000"),
+        _review(QUOTA_REFUSAL, "2026-10-07T16:30:40Z", commit="d7efa49000",
+                url=PR_URL + "#pullrequestreview-2"),
+        head=head,
+    )
+
+
+def test_a_quota_refusal_on_the_head_is_named_not_called_unparseable():
+    """It is a review of the head, so the head reads as answered: without a
+    name of its own the loop is told the overview could not be read, and the
+    requester that the head is already reviewed."""
+    overview = latest_reviewer_overview(_refused_pr(), COPILOT)
+
+    assert overview["covers_head"] is True
+    assert overview["refusal"] == "quota_exhausted"
+    assert overview["complete"] is False
+    assert "insufficient remaining quota" in overview["assessment"]
+    assert clean_blocked_by([], overview, head_review_vendor=True, known_thread_ids=set()) == "reviewer_refused"
+    assert "restore" in fgt.CLEAN_BLOCKED_HINTS["reviewer_refused"]
+
+
+def test_a_refusal_of_an_earlier_head_leaves_the_new_head_unreviewed():
+    overview = latest_reviewer_overview(_refused_pr(head="aaaaaaa000"), COPILOT)
+    # Neither review is of the new head: the newest readable overview is reported.
+    assert overview.get("refusal") is None
+    assert clean_blocked_by([], overview, head_review_vendor=True) == "no_review_for_head"
+
+
+def test_an_ordinary_overview_carries_no_refusal_key():
+    overview = latest_reviewer_overview(_pr(_review(OVERVIEW, "2026-10-07T15:46:14Z")), COPILOT)
+    assert "refusal" not in overview
+
+
+def test_the_wait_reads_copilots_refusal_from_its_head_review():
+    """Copilot's wait is anchored on the head, not on a timestamp: a refusal
+    review of the head ends it, whatever ``after_iso`` says."""
+    refusal = fgt.reviewer_refusal(_refused_pr(), COPILOT, after_iso="2026-10-07T16:30:00Z")
+
+    assert refusal["kind"] == "quota_exhausted"
+    assert refusal["source"] == "review"
+    assert refusal["url"].endswith("#pullrequestreview-2")
+    assert refusal["created_at"] == "2026-10-07T16:30:40Z"
+    assert fgt.reviewer_refusal(_refused_pr(), COPILOT, after_iso="2026-10-08T00:00:00Z") == refusal
+
+
+def test_a_refusal_of_an_earlier_head_does_not_end_the_wait_for_the_new_one():
+    assert fgt.reviewer_refusal(_refused_pr(head="aaaaaaa000"), COPILOT) is None
+
+
+def test_an_ordinary_head_review_is_not_a_refusal():
+    pull = _pr(_review(OVERVIEW, "2026-10-07T15:46:14Z"))
+    assert fgt.reviewer_refusal(pull, COPILOT) is None
+
+
+def test_the_stop_block_points_at_the_review(capsys):
+    refusal = fgt.reviewer_refusal(_refused_pr(), COPILOT)
+    fgt.print_reviewer_refusal(
+        {"status": "refused", **refusal}, author=COPILOT, json_output=False, color_enabled=False
+    )
+    out = capsys.readouterr().out
+    assert "refused the review: Copilot was unable to review" in out
+    assert f"Review: {PR_URL}#pullrequestreview-2" in out
+    assert "ask the user NOW" in out
+

@@ -146,6 +146,12 @@ CLEAN_BLOCKED_HINTS = {
         "fetch (page limit or deleted thread); check the review before calling "
         "this PR clean."
     ),
+    "reviewer_refused": (
+        "{reviewer} declined to review the current head (its review says why, "
+        "usually an exhausted quota); nothing was reviewed. Do not wait and do "
+        "not re-request: ask the user whether to stop the loop or to restore "
+        "the reviewer's quota and request the review again."
+    ),
 }
 
 DISCUSSION_ANCHOR_RE = re.compile(r"#discussion_r(\d+)$")
@@ -174,6 +180,14 @@ SUMMARY_FINDING_HEADING_RE = re.compile(
     r"^#{2,6}[ \t]+(?P<word>" + "|".join(SEVERITY_WORDS) + r")\b[ \t]*[:\-–—][ \t]*"
     r"(?P<title>.+?)[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
+)
+# A review skill that posts inline comments opens each with its grade in bold
+# and a colon, sometimes behind an emoji: "**Warning**: …", "**Suggestion:** …",
+# "⛔ **Critical: This migration would run out of order.**". The colon is
+# required: "**Low** risk of regression" rates nothing.
+INLINE_GRADE_RE = re.compile(
+    r"\A\s*(?:[^\w\s*`]{1,3}\s*)?\*\*(?P<word>" + "|".join(SEVERITY_WORDS) + r")(?:\*\*[ \t]*:|[ \t]*:)",
+    re.IGNORECASE,
 )
 SUMMARY_FILE_FIELD_RE = re.compile(r"\*\*File\*\*:?\s*:?\s*`?(?P<token>[^`\s]+)", re.IGNORECASE)
 PATH_LINE_RE = re.compile(r"^(?P<path>.+?):(?P<line>\d+)(?:-\d+)?$")
@@ -230,6 +244,9 @@ CLAUDE_OPEN_ITEM_SEVERITIES = {
 CLAUDE_CLEAN_PHRASE_RE = re.compile(
     r"(?:\bno (?:new )?(?:blocking )?(?:issues|bugs|problems)(?: were)?(?: found)?\b"
     r"|\bnothing blocking\b|\bfound no (?:bugs|issues)\b"
+    # A job that reviews one kind of change says so when the PR has none
+    # ("No migration changes — nothing to review").
+    r"|\bnothing to review\b"
     # Codex's clean receipt wording.
     r"|\bdidn't find any (?:major )?issues\b)",
     re.IGNORECASE,
@@ -254,11 +271,22 @@ def summary_approves(text: str) -> bool:
     """
     if CLAUDE_CLEAN_PHRASE_RE.search(text):
         return True
-    for verdict in SUMMARY_VERDICT_LINE_RE.finditer(text):
-        line = verdict.group("text")
+    verdicts = [verdict.group("text") for verdict in SUMMARY_VERDICT_LINE_RE.finditer(text)]
+    # A tally line is a verdict line without the label:
+    # "**0 Critical, 0 Warnings, 0 Suggestions** — Approve".
+    for line in [*verdicts, *_summary_tally_lines(text)]:
         if SUMMARY_VERDICT_APPROVES_RE.search(line) and not SUMMARY_VERDICT_NEGATED_RE.search(line):
             return True
     return bool(SUMMARY_APPROVED_BADGE_RE.search(text))
+
+
+def _summary_tally_lines(text: str) -> list[str]:
+    """Lines that count findings per grade, emphasis stripped (see ``SUMMARY_TALLY_LINE_RE``)."""
+    return [
+        re.sub(r"[*_`]+", "", line)
+        for line in text.splitlines()
+        if review_vendors.SUMMARY_TALLY_LINE_RE.search(line)
+    ]
 
 
 # Back-compat name: callers that only need "does this body approve".
@@ -417,6 +445,7 @@ query($owner:String!, $repo:String!, $number:Int!) {
           author { login __typename }
           body
           createdAt
+          lastEditedAt
           url
         }
       }
@@ -1038,6 +1067,9 @@ def severity_in_text(body: str) -> str:
     claude_match = CLAUDE_INLINE_SEVERITY_RE.match(body)
     if claude_match:
         return CLAUDE_INLINE_SEVERITIES[claude_match.group(1)]
+    grade_match = INLINE_GRADE_RE.match(body)
+    if grade_match:
+        return SEVERITY_WORDS[grade_match.group("word").lower()]
     field_match = SEVERITY_FIELD_RE.search(body)
     if field_match:
         return SEVERITY_WORDS.get(field_match.group("word").lower(), "unknown")
@@ -1230,28 +1262,15 @@ def filter_reviews(pull_request: dict[str, Any], author: str) -> list[dict[str, 
     ]
 
 
-# A reviewer can decline outright — quota exhausted, service withdrawn. That is
-# a top-level PR comment, not a review, so the activity fingerprint never sees
-# it and the wait would otherwise burn its whole timeout on a reviewer that
-# already answered. Patterns are deliberately narrow so a review that merely
-# discusses rate limiting is not mistaken for a refusal.
-#
-# The two kinds differ in what the user can do about it: a quota cap is
-# recoverable (upgrade the account or add credits, then retry the same wait),
-# a withdrawn service is not. Only the recoverable kind is worth interrupting
-# the user for.
-REFUSAL_QUOTA = "quota_exhausted"
-REFUSAL_WITHDRAWN = "withdrawn"
-
-REVIEWER_REFUSAL_RES = (
-    (REFUSAL_QUOTA, re.compile(r"reached your\b.{0,60}\blimits?\b", re.IGNORECASE | re.DOTALL)),
-    (REFUSAL_QUOTA, re.compile(r"usage limits?\b.{0,40}\bcode review", re.IGNORECASE | re.DOTALL)),
-    (REFUSAL_WITHDRAWN, re.compile(r"\bhas been sunset\b", re.IGNORECASE)),
-    (
-        REFUSAL_WITHDRAWN,
-        re.compile(r"review\w*\b.{0,40}\bno longer (available|supported)\b", re.IGNORECASE | re.DOTALL),
-    ),
-)
+# A reviewer can decline outright — quota exhausted, service withdrawn. Codex
+# says so in a top-level PR comment, which the activity fingerprint never
+# sees; Copilot says so in a review of the head, which reads as an answer.
+# Either way the wait would end on nothing to act on, or burn its whole
+# timeout on a reviewer that already answered. The patterns and the two kinds
+# live in review_vendors, shared with request_rereview.py.
+REFUSAL_QUOTA = review_vendors.REFUSAL_QUOTA
+REFUSAL_WITHDRAWN = review_vendors.REFUSAL_WITHDRAWN
+REVIEWER_REFUSAL_RES = review_vendors.REVIEWER_REFUSAL_RES
 
 
 def print_reviewer_refusal(
@@ -1272,7 +1291,8 @@ def print_reviewer_refusal(
         "Waiting cannot help; the reviewer already answered.",
     ]
     if refusal.get("url"):
-        lines.append(f"Comment: {refusal['url']}")
+        label = "Review" if refusal.get("source") == "review" else "Comment"
+        lines.append(f"{label}: {refusal['url']}")
     if quota:
         # Recoverable: the cap lifts the moment the user pays for it, so the
         # decision is theirs and it has to be asked now — not after a timeout.
@@ -1332,8 +1352,13 @@ def reviewer_refusal(
 ) -> dict[str, Any] | None:
     """Return the reviewer's refusal to review, if it posted one.
 
-    Only the reviewer's own top-level comments count, and only those newer than
+    Two places are read. The reviewer's own top-level comments, newer than
     ``after_iso`` — a refusal from a previous cycle must not end this wait.
+    And the reviewer's standing review of the head (``head_review``: of the
+    current head, with no newer request waiting), which is where Copilot
+    declines; for a vendor asked by comment that review must be newer than
+    ``after_iso`` too, while a review-request vendor's wait is anchored on
+    the head and not on a timestamp.
     """
     for comment in (pull_request.get("comments") or {}).get("nodes") or []:
         if (comment.get("author") or {}).get("login") != author:
@@ -1342,7 +1367,7 @@ def reviewer_refusal(
         if after_iso and created_at <= after_iso:
             continue
         body = comment.get("body") or ""
-        kind = next((label for label, pattern in REVIEWER_REFUSAL_RES if pattern.search(body)), None)
+        kind = review_vendors.refusal_kind(body)
         if kind is None:
             continue
         return {
@@ -1351,7 +1376,23 @@ def reviewer_refusal(
             "created_at": created_at,
             "url": comment.get("url"),
         }
-    return None
+    review = head_review(pull_request, author)
+    if review is None:
+        return None
+    kind = review_vendors.refusal_kind(review.get("body"))
+    if kind is None:
+        return None
+    submitted_at = review.get("submittedAt") or ""
+    head_anchored = reviewer_resolver.trigger_kind_for(author) == "review_request"
+    if after_iso and not head_anchored and submitted_at <= after_iso:
+        return None
+    return {
+        "kind": kind,
+        "reason": " ".join((review.get("body") or "").replace(">", " ").split())[:200],
+        "created_at": submitted_at,
+        "url": review.get("url"),
+        "source": "review",
+    }
 
 
 BLOB_ANCHOR_RE = re.compile(
@@ -1430,6 +1471,11 @@ def summary_review_comments(
     comments carrying that vendor's review signal: the action's "Claude Code
     is working…" tracking comment, a Linear link-back, or any other bot note
     under the same login is not a review.
+
+    A summary edited in place (a job that keeps one sticky comment and
+    rewrites it on every push) is returned as the review it now holds:
+    ``createdAt`` is its edit time, and its ``id`` carries that time, so the
+    findings of one push are not taken for the previous push's.
     """
     if not reviewer_resolver.summary_comments_for(author):
         return []
@@ -1440,8 +1486,13 @@ def summary_review_comments(
             continue
         if (comment.get("author") or {}).get("login") != author:
             continue
-        if review_vendors.summary_review_vendor(comment.get("body")) is not vendor:
+        if review_vendors.summary_review_vendor(comment.get("body"), selected=True) is not vendor:
             continue
+        posted_at = review_vendors.comment_posted_at(comment)
+        if posted_at != (comment.get("createdAt") or ""):
+            comment = dict(comment, createdAt=posted_at)
+            if comment.get("id"):
+                comment["id"] = f"{comment['id']}@{posted_at}"
         out.append(comment)
     return sorted(out, key=lambda c: c.get("createdAt") or "")
 
@@ -1535,10 +1586,19 @@ def _graded_item_findings(text: str) -> list[tuple[int, int, dict[str, Any]]]:
 
 
 def summary_verdict_tally(text: str) -> int | None:
-    """The number of findings a summary's verdict line counts; None without one."""
-    for verdict in SUMMARY_VERDICT_LINE_RE.finditer(text):
+    """The number of findings a summary's verdict line counts; None without one.
+
+    The ``**Verdict:**`` line when it carries the count, else the first line
+    that counts findings per grade on its own ("**0 Critical, 1 Warning, 2
+    Suggestions** — Comment"): a review skill is free to drop the label.
+    """
+    labelled = [
+        re.sub(r"[*_`]+", "", verdict.group("text"))
+        for verdict in SUMMARY_VERDICT_LINE_RE.finditer(text)
+    ]
+    for line in [*labelled, *_summary_tally_lines(text)]:
         total, counted = 0, False
-        for match in SUMMARY_TALLY_RE.finditer(verdict.group("text")):
+        for match in SUMMARY_TALLY_RE.finditer(line):
             word = match.group("word").lower()
             if word not in SEVERITY_WORDS and word.endswith("s"):
                 word = word[:-1]
@@ -1565,7 +1625,7 @@ def parse_summary_comment(body: Any) -> dict[str, Any] | None:
     findings read than counted, or neither a shape nor approval phrasing,
     is ``complete: False`` — the agent reads it — rather than a short count.
     """
-    if review_vendors.summary_review_vendor(body) is None:
+    if review_vendors.summary_review_vendor(body, selected=True) is None:
         return None
     text = re.sub(r"<!--.*?-->", "", body, flags=re.DOTALL)
     approving = summary_approves(text)
@@ -1661,6 +1721,10 @@ def parse_summary_comment(body: Any) -> dict[str, Any] | None:
         "findings": findings,
         "unlinked_findings": 0,
         "complete": open_findings is not None,
+        # The count the summary itself claims (None without a tally). More
+        # than ``findings`` when the job posted the rest as inline comments;
+        # ``summary_comment_overview`` looks for those.
+        "declared_findings": declared,
     }
 
 
@@ -1765,22 +1829,68 @@ def summary_comment_overview(
     comment_id = comment.get("id") or hashlib.sha1(
         (comment.get("body") or "").encode()
     ).hexdigest()[:16]
+    open_findings, complete = parsed["open_findings"], parsed["complete"]
+    finding_ids = [
+        f"pr-comment:{comment_id}:{index}"
+        for index in range(1, len(parsed["findings"]) + 1)
+    ]
+    declared = parsed["declared_findings"]
+    if not complete and declared is not None:
+        # The summary counts more findings than it lists: a job with an
+        # inline-comment tool posts each finding on its line and only the
+        # tally here. The threads it opened in this review round are those
+        # findings; with all of them on the PR the count is accounted for,
+        # and the clean gate reads their live state like any thread's.
+        inline_ids = _inline_round_discussion_ids(pull_request, author, comment)
+        if len(parsed["findings"]) + len(inline_ids) >= declared:
+            open_findings, complete = declared, True
+            finding_ids.extend(inline_ids)
     return {
         "assessment": parsed["assessment"],
         "approving": parsed["approving"],
-        "open_findings": parsed["open_findings"],
-        "complete": parsed["complete"],
+        "open_findings": open_findings,
+        "complete": complete,
         "covers_head": bool(head) and (not committed or created >= committed),
         "commit": None,
         "submitted_at": created,
         "url": comment.get("url"),
-        "finding_ids": [
-            f"pr-comment:{comment_id}:{index}"
-            for index in range(1, len(parsed["findings"]) + 1)
-        ],
+        "finding_ids": finding_ids,
         "unlinked_findings": parsed["unlinked_findings"],
         "source": "comment",
     }
+
+
+def _inline_round_discussion_ids(
+    pull_request: dict[str, Any], author: str, summary: dict[str, Any]
+) -> list[str]:
+    """Discussion ids of the threads ``author`` opened in the review round ``summary`` closes.
+
+    The round runs from the author's previous summary comment to this one:
+    the job posts its inline comments first and its summary last.
+    """
+    closed_at = summary.get("createdAt") or ""
+    opened_at = max(
+        (
+            other.get("createdAt") or ""
+            for other in summary_review_comments(pull_request, author)
+            if (other.get("createdAt") or "") < closed_at
+        ),
+        default="",
+    )
+    ids: list[str] = []
+    for thread in (pull_request.get("reviewThreads") or {}).get("nodes") or []:
+        if not isinstance(thread, dict):
+            continue
+        first = next(iter(_iter_comments(thread)), None)
+        if not isinstance(first, dict) or (first.get("author") or {}).get("login") != author:
+            continue
+        created_at = first.get("createdAt") or ""
+        if not opened_at < created_at <= closed_at:
+            continue
+        match = DISCUSSION_ANCHOR_RE.search(first.get("url") or "")
+        if match:
+            ids.append(match.group(1))
+    return ids
 
 
 _PROVENANCE_UNSET = object()
@@ -2023,7 +2133,7 @@ def annotate_reviewer_severity(
 
 def _overview_record(review: dict[str, Any], parsed: dict[str, Any] | None, head: str) -> dict[str, Any]:
     commit = (review.get("commit") or {}).get("oid")
-    return {
+    record = {
         "assessment": parsed["assessment"] if parsed else "",
         "approving": parsed["approving"] if parsed else False,
         "open_findings": parsed["open_findings"] if parsed else None,
@@ -2035,6 +2145,13 @@ def _overview_record(review: dict[str, Any], parsed: dict[str, Any] | None, head
         "finding_ids": [f["discussion_id"] for f in parsed["findings"]] if parsed else [],
         "unlinked_findings": parsed["unlinked_findings"] if parsed else 0,
     }
+    refusal = None if parsed else review_vendors.refusal_kind(review.get("body"))
+    if refusal:
+        # The review is the reviewer declining to review (Copilot out of
+        # quota): the head was answered, but not reviewed.
+        record["refusal"] = refusal
+        record["assessment"] = " ".join((review.get("body") or "").split())[:200]
+    return record
 
 
 def reviewer_overview_for(pull_request: dict[str, Any], author: str) -> dict[str, Any] | None:
@@ -2132,6 +2249,8 @@ def clean_blocked_by(
     """
     if threads or not head_review_vendor:
         return None
+    if overview is not None and overview.get("refusal") and overview.get("covers_head"):
+        return "reviewer_refused"
     if overview is None or not overview.get("covers_head"):
         return "no_review_for_head"
     if not overview.get("complete") or overview.get("open_findings") is None:
