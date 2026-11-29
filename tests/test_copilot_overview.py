@@ -611,3 +611,24 @@ def test_the_stop_block_points_at_the_review(capsys):
     assert f"Review: {PR_URL}#pullrequestreview-2" in out
     assert "ask the user NOW" in out
 
+
+def test_a_real_review_after_the_refusal_is_what_the_wait_reads():
+    """The quota came back and the retry was reviewed, on the same head: the
+    newest review of the head decides, not the first."""
+    pull = _pr(
+        _review(QUOTA_REFUSAL, "2026-10-07T16:30:40Z", commit="d7efa49000",
+                url=PR_URL + "#pullrequestreview-2"),
+        _review(OVERVIEW, "2026-10-07T17:10:00Z", commit="d7efa49000",
+                url=PR_URL + "#pullrequestreview-3"),
+        head="d7efa49000",
+    )
+    assert fgt.reviewer_refusal(pull, COPILOT) is None
+    assert "refusal" not in latest_reviewer_overview(pull, COPILOT)
+
+
+def test_an_overview_that_mentions_a_quota_is_a_review_not_a_refusal():
+    body = OVERVIEW + "\nCopilot was unable to review this pull request's quota handling in full.\n"
+    pull = _pr(_review(body, "2026-10-07T15:46:14Z"))
+    assert fgt.reviewer_refusal(pull, COPILOT) is None
+    assert "refusal" not in latest_reviewer_overview(pull, COPILOT)
+

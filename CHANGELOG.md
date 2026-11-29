@@ -73,7 +73,9 @@ All notable changes to this project will be documented in this file. The format 
   is restored goes through. Measured on 633 Copilot reviews from three
   repositories: 630 were this refusal and are recognized, the other three
   (excluded files, a runner timeout) are not misread, and none of the 294
-  other reviews and 980 comments on the same pull requests is.
+  other reviews and 979 comments on the same pull requests is. A review
+  body counts as a refusal only when it is the short notice itself and does
+  not read as an overview, and the newest review of the head decides.
 - **Claude summaries without the marker or the `**Verdict:**` label.** A CI
   job's summary was recognized only by `<!-- review:complete -->` (or the
   hosted markers) and its count only on a `**Verdict:**` line. Summaries that
@@ -83,13 +85,14 @@ All notable changes to this project will be documented in this file. The format 
   discovery and a reviewed head stayed `no_review_for_head`. They are read
   now; the clean opening only from the selected reviewer. On the last 100
   merged pull requests of two repositories whose jobs write this way,
-  recognized summaries went from 0 of 212 to 209 and from 0 of 96 to 96.
+  recognized summaries went from 0 of 212 to 209 and from 0 of 95 to 95.
 - **A summary that only counts its findings is checked against the inline
   threads.** A job with an inline-comment tool posts each finding on its line
   and the tally in the summary. The threads the reviewer opened in that
   review round now account for the count, so the overview is complete and
   the clean gate reads their live state, instead of `overview_unparseable`
-  on every such review.
+  on every such review. The round starts at the reviewer's previous summary
+  or at the head's arrival on the PR, whichever is later.
 - **A sticky summary is as new as its last edit.** A job that keeps one
   summary comment per pull request and rewrites it on every push left
   `createdAt` at the first run, so the summary never covered a later head.

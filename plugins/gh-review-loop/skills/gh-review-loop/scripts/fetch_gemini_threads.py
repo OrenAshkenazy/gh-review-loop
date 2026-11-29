@@ -1376,10 +1376,24 @@ def reviewer_refusal(
             "created_at": created_at,
             "url": comment.get("url"),
         }
-    review = head_review(pull_request, author)
-    if review is None:
+    if head_review(pull_request, author) is None:
         return None
-    kind = review_vendors.refusal_kind(review.get("body"))
+    # The newest review of the head decides: a refusal followed by a real
+    # review of the same head (the quota came back) is not a refusal any more.
+    head = pull_request.get("headRefOid") or ""
+    review = max(
+        (
+            candidate for candidate in filter_reviews(pull_request, author)
+            if candidate.get("state") not in ("PENDING", "DISMISSED")
+            and ((candidate.get("commit") or {}).get("oid") or "") == head
+        ),
+        key=lambda candidate: candidate.get("submittedAt") or "",
+        default=None,
+    )
+    if review is None or parse_reviewer_overview(review.get("body"), author) is not None:
+        # A review that reads as one reviewed, whatever its prose mentions.
+        return None
+    kind = review_vendors.review_refusal_kind(review.get("body"))
     if kind is None:
         return None
     submitted_at = review.get("submittedAt") or ""
@@ -1490,7 +1504,7 @@ def summary_review_comments(
             continue
         posted_at = review_vendors.comment_posted_at(comment)
         if posted_at != (comment.get("createdAt") or ""):
-            comment = dict(comment, createdAt=posted_at)
+            comment = dict(comment, createdAt=posted_at, rewritten=True)
             if comment.get("id"):
                 comment["id"] = f"{comment['id']}@{posted_at}"
         out.append(comment)
@@ -1865,11 +1879,15 @@ def _inline_round_discussion_ids(
 ) -> list[str]:
     """Discussion ids of the threads ``author`` opened in the review round ``summary`` closes.
 
-    The round runs from the author's previous summary comment to this one:
-    the job posts its inline comments first and its summary last.
+    The round ends at the summary (the job posts its inline comments first and
+    its summary last) and starts at the later of the author's previous summary
+    and the head's arrival on the PR: a review of this head cannot have begun
+    before the head existed. A sticky summary has no previous one, so only the
+    head's arrival bounds its round; when that is unknown too, nothing can
+    tell this round's threads from an earlier push's, and none is counted.
     """
     closed_at = summary.get("createdAt") or ""
-    opened_at = max(
+    previous = max(
         (
             other.get("createdAt") or ""
             for other in summary_review_comments(pull_request, author)
@@ -1877,6 +1895,10 @@ def _inline_round_discussion_ids(
         ),
         default="",
     )
+    arrived = head_arrived_at(pull_request) or ""
+    opened_at = max(previous, arrived if arrived <= closed_at else "")
+    if summary.get("rewritten") and not opened_at:
+        return []
     ids: list[str] = []
     for thread in (pull_request.get("reviewThreads") or {}).get("nodes") or []:
         if not isinstance(thread, dict):
@@ -2145,7 +2167,7 @@ def _overview_record(review: dict[str, Any], parsed: dict[str, Any] | None, head
         "finding_ids": [f["discussion_id"] for f in parsed["findings"]] if parsed else [],
         "unlinked_findings": parsed["unlinked_findings"] if parsed else 0,
     }
-    refusal = None if parsed else review_vendors.refusal_kind(review.get("body"))
+    refusal = None if parsed else review_vendors.review_refusal_kind(review.get("body"))
     if refusal:
         # The review is the reviewer declining to review (Copilot out of
         # quota): the head was answered, but not reviewed.

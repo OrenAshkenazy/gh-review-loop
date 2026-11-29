@@ -1555,3 +1555,47 @@ def test_a_summary_rewritten_unasked_shows_the_repository_reviews_every_push():
     state = request_rereview.summary_review_state(asked, review_vendors.CLAUDE, login="github-actions")
     assert state["reviews_on_push"] is False  # the rewrite answered a ping
 
+
+# --- review follow-ups ------------------------------------------------------------
+
+def test_a_claude_review_that_mentions_a_sunset_is_not_a_refusal():
+    body = "Nothing blocking. The legacy endpoint has been sunset.\n\n<!-- bhrv:87bf3c3ca48109a6 -->"
+    pull = _pr(reviews=[_review(body, "2026-10-21T10:00:00Z", commit=NEW_HEAD)], head=NEW_HEAD)
+    assert parse_claude_overview(body) is not None
+    assert fgt.reviewer_refusal(pull, CLAUDE) is None
+    assert "refusal" not in reviewer_overview_for(pull, CLAUDE)
+
+
+def test_both_summary_queries_fetch_the_edit_time():
+    # The requester reads its own query: without the field there, a rewritten
+    # summary would be dated by its creation and the head pinged again.
+    assert "lastEditedAt" in request_rereview.SUMMARY_STATE_QUERY
+    assert "lastEditedAt" in fgt.QUERY
+
+
+def test_a_sticky_summarys_count_is_not_met_by_an_earlier_pushs_threads(ci_reviewer):
+    """One comment, rewritten per push, so there is no previous summary to
+    start the round at: the head's arrival does. A resolved thread from the
+    previous head must not account for the warning this push's review counts."""
+    sticky = _sticky("**0 Critical, 1 Warning, 0 Suggestions** — Comment\n<!-- claude-schema-review-summary -->",
+                     "2026-11-26T14:30:56Z", "2026-11-26T15:31:57Z")
+    earlier = _inline("T1", 11, "2026-11-26T14:30:00Z", resolved=True)  # the first push's
+    pull = _pr(comments=[sticky], threads=[earlier], head=NEW_HEAD, committed="2026-11-26T15:29:09Z")
+    overview = reviewer_overview_for(pull, ci_reviewer)
+    assert overview["complete"] is False
+    assert clean_blocked_by([], overview, head_review_vendor=True,
+                            known_thread_ids={"11"}) == "overview_unparseable"
+
+    current = _inline("T2", 12, "2026-11-26T15:31:00Z", resolved=True)  # this push's
+    pull = _pr(comments=[sticky], threads=[earlier, current], head=NEW_HEAD,
+               committed="2026-11-26T15:29:09Z")
+    overview = reviewer_overview_for(pull, ci_reviewer)
+    assert overview["complete"] is True and overview["finding_ids"] == ["12"]
+
+
+def test_a_sticky_summary_with_no_known_head_arrival_counts_no_inline_thread(ci_reviewer):
+    sticky = _sticky("0 Critical, 1 Warning, 0 Suggestions — Comment",
+                     "2026-11-26T14:30:56Z", "2026-11-26T15:31:57Z")
+    pull = _pr(comments=[sticky], threads=[_inline("T1", 11, "2026-11-26T15:31:00Z")], head=NEW_HEAD)
+    assert reviewer_overview_for(pull, ci_reviewer)["complete"] is False
+

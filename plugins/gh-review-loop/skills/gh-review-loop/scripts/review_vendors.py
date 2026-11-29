@@ -336,3 +336,15 @@ def refusal_kind(body: str | None) -> str | None:
         return None
     return next((kind for kind, pattern in REVIEWER_REFUSAL_RES if pattern.search(body)), None)
 
+
+# A refusal is a notice of a sentence or two. A review that reviews can say
+# "the legacy endpoint has been sunset" in passing; it is longer than this.
+REVIEW_REFUSAL_MAX_CHARS = 400
+
+
+def review_refusal_kind(body: str | None) -> str | None:
+    """``refusal_kind`` for a submitted review's body: only when the body is the notice itself."""
+    if not isinstance(body, str) or len(body.strip()) > REVIEW_REFUSAL_MAX_CHARS:
+        return None
+    return refusal_kind(body)
+
