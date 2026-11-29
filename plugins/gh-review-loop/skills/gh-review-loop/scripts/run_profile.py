@@ -2,9 +2,18 @@
 """Execute a verification profile's checks and compute the required-gate.
 
 Each check ``command`` is split with ``shlex`` and run WITHOUT a shell, with
-``cwd`` set to the profile's ``working_directory`` and a wall-clock timeout.
-The gate fails iff any ``required`` check fails or times out; non-required
-failures are recorded but non-gating.
+``cwd`` set to the profile's ``working_directory`` and a wall-clock timeout
+(the check's own ``timeout_seconds``, else the profile's). The gate fails iff
+any ``required`` check fails or times out; non-required failures are recorded
+but non-gating.
+
+A check with ``scope: "changed"`` runs on the pull request's changed code
+only: ``{packages}`` in its command becomes the Go package directories that
+hold a changed file, ``{files}`` the changed files (narrowed by the check's
+``extensions``), and a check with neither runs whole when a changed file
+belongs to its directory. A file belongs to the deepest check directory above
+it, so a nested module's files never start the root project's check. A check
+no changed file reaches is ``skipped``; when every check is, so is the run.
 """
 from __future__ import annotations
 
@@ -19,6 +28,15 @@ from typing import Any
 
 
 _TAIL_LINES = 20
+
+PACKAGES_PLACEHOLDER = "{packages}"
+FILES_PLACEHOLDER = "{files}"
+# One command line per this many changed files, so a large PR cannot exceed
+# the OS argument limit.
+_FILES_PER_RUN = 200
+# Directories the go tool itself ignores inside a module.
+_GO_IGNORED_DIR_PREFIXES = (".", "_")
+_GO_IGNORED_DIRS = frozenset({"testdata", "vendor"})
 
 
 def _output_tail(text: str) -> str:
@@ -53,7 +71,7 @@ class CheckResult:
     name: str
     command: str
     required: bool
-    status: str  # "passed" | "failed" | "timeout"
+    status: str  # "passed" | "failed" | "timeout" | "skipped"
     returncode: int | None
     duration_s: float
     # Populated only for non-passing checks to keep serialised output compact.
@@ -64,42 +82,31 @@ class CheckResult:
 
 @dataclasses.dataclass
 class ProfileRunResult:
-    verification: str  # "passed" | "failed"
+    verification: str  # "passed" | "failed" | "skipped"
     checks: list[CheckResult]
     failed_required: list[str]
+    # Set when the result needs a word of explanation: nothing ran, or a
+    # changed-code check ran on everything because the changes were unknown.
+    reason: str = ""
 
     def to_details(self) -> dict[str, Any]:
         """JSON-serializable shape for --verification-details."""
-        return {
+        details: dict[str, Any] = {
             "verification": self.verification,
             # failed_check: first failed check name — consumed by format_run_summary.
             "failed_check": self.failed_required[0] if self.failed_required else None,
             "failed_required": self.failed_required,
             "checks": [dataclasses.asdict(c) for c in self.checks],
         }
+        if self.reason:
+            details["reason"] = self.reason
+        return details
 
 
-def _run_one(check: Any, cwd: Path, timeout: int) -> CheckResult:
+def _run_argv(
+    name: str, command: str, required: bool, argv: list[str], cwd: Path, timeout: int
+) -> CheckResult:
     start = time.monotonic()
-    # A profile can be hand-edited or corrupted; never trust the shape.
-    if not isinstance(check, dict):
-        return CheckResult("<invalid>", repr(check), True, "failed", None,
-                           time.monotonic() - start, reason_code="invalid_check")
-    name = str(check.get("name", "<unnamed>"))
-    command = check.get("command")
-    required = bool(check.get("required", True))
-    if not isinstance(command, str):
-        return CheckResult(name, str(command), required, "failed", None,
-                           time.monotonic() - start, reason_code="invalid_command")
-    try:
-        argv = shlex.split(command)
-    except ValueError:
-        # Malformed/unclosed quotes in a hand-edited command.
-        return CheckResult(name, command, required, "failed", None,
-                           time.monotonic() - start, reason_code="invalid_command")
-    if not argv:
-        return CheckResult(name, command, required, "failed", None,
-                           time.monotonic() - start, reason_code="invalid_command")
     try:
         proc = subprocess.run(  # noqa: S603 - command is user-confirmed, no shell
             argv,
@@ -131,11 +138,225 @@ def _run_one(check: Any, cwd: Path, timeout: int) -> CheckResult:
     )
 
 
-def run_profile(profile: Any, repo_root: Path | str) -> ProfileRunResult:
+def _check_timeout(check: dict[str, Any], default: int) -> int:
+    """The check's own ``timeout_seconds`` when it is a positive number, else ``default``."""
+    value = check.get("timeout_seconds")
+    if isinstance(value, bool):
+        return default
+    try:
+        timeout = int(value)
+    except (TypeError, ValueError):
+        return default
+    return timeout if timeout > 0 else default
+
+
+def _is_changed_scope(check: Any, profile_scope: Any) -> bool:
+    if not isinstance(check, dict):
+        return False
+    scope = check.get("scope", profile_scope)
+    return scope == "changed"
+
+
+def _normalize_directory(directory: str) -> str:
+    """A check directory in the posix form changed paths use (``.`` for the root)."""
+    parts = [part for part in directory.replace("\\", "/").split("/") if part not in ("", ".")]
+    return "/".join(parts) or "."
+
+
+def _owned_files(
+    directory: str, directories: set[str], changed_files: list[str]
+) -> list[str]:
+    """The changed files that belong to ``directory``, relative to it.
+
+    A file belongs to the deepest check directory above it: a nested module's
+    file is that module's, not the root project's.
+    """
+    owned = []
+    for path in changed_files:
+        folder = path.rpartition("/")[0] or "."
+        current = folder
+        while current not in directories and current != ".":
+            current = current.rpartition("/")[0] or "."
+        if current != directory:
+            continue
+        owned.append(path if directory == "." else path[len(directory) + 1:])
+    return owned
+
+
+def _go_package_dirs(cwd: Path, files: list[str], timeout: int) -> list[str]:
+    """``./dir`` arguments for the Go packages that hold a changed ``.go`` file.
+
+    Directories the go tool ignores are left out, as is a directory whose Go
+    files are all gone. ``go list`` then drops the ones the default build sees
+    no Go file in (a folder built only under another tag or target), which
+    ``go test`` would fail on; when it cannot run, the list is used as is.
+    """
+    directories: list[str] = []
+    for path in files:
+        if not path.endswith(".go"):
+            continue
+        folder = path.rpartition("/")[0]
+        parts = folder.split("/") if folder else []
+        if any(part in _GO_IGNORED_DIRS or part.startswith(_GO_IGNORED_DIR_PREFIXES) for part in parts):
+            continue
+        argument = f"./{folder}" if folder else "."
+        if argument in directories:
+            continue
+        try:
+            has_go = any((cwd / folder).glob("*.go"))
+        except OSError:
+            has_go = False
+        if has_go:
+            directories.append(argument)
+    if not directories:
+        return []
+    buildable = _go_buildable_dirs(cwd, directories, timeout)
+    if buildable is None:
+        return directories
+    try:
+        root = cwd.resolve()
+        return [d for d in directories if (root / d).resolve() in buildable]
+    except OSError:
+        return directories
+
+
+def _go_buildable_dirs(cwd: Path, directories: list[str], timeout: int) -> set[Path] | None:
+    """The directories among ``directories`` the default build has Go files in.
+
+    None when ``go list`` cannot say (no go toolchain, not a module, a
+    timeout): the caller then keeps every directory.
+    """
+    template = "{{if or .GoFiles .TestGoFiles .XTestGoFiles}}{{.Dir}}{{end}}"
+    try:
+        proc = subprocess.run(  # noqa: S603,S607 - fixed argv, no shell
+            ["go", "list", "-e", "-f", template, *directories],
+            cwd=str(cwd), timeout=min(timeout, 120), capture_output=True,
+            text=True, encoding="utf-8", errors="replace",
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        return {Path(line).resolve() for line in proc.stdout.splitlines() if line.strip()}
+    except OSError:
+        return None
+
+
+def _expand_changed(
+    argv: list[str], check: dict[str, Any], cwd: Path, owned: list[str] | None, timeout: int
+) -> list[list[str]] | None:
+    """The command lines a changed-code check runs, or None when it has nothing to run.
+
+    ``owned`` is None when the changed files are unknown: the check then runs
+    on everything (``./...`` for packages, ``.`` for files) rather than not at
+    all.
+    """
+    has_packages = PACKAGES_PLACEHOLDER in argv
+    has_files = FILES_PLACEHOLDER in argv
+
+    def fill(values_for: dict[str, list[str]]) -> list[str]:
+        out: list[str] = []
+        for token in argv:
+            out.extend(values_for.get(token, [token]))
+        return out
+
+    if owned is None:
+        return [fill({PACKAGES_PLACEHOLDER: ["./..."], FILES_PLACEHOLDER: ["."]})]
+    extensions = check.get("extensions")
+    if isinstance(extensions, list) and extensions:
+        suffixes = tuple(e for e in extensions if isinstance(e, str) and e)
+        owned = [path for path in owned if path.endswith(suffixes)] if suffixes else owned
+    if not owned:
+        return None
+    packages: list[str] = []
+    if has_packages:
+        packages = _go_package_dirs(cwd, owned, timeout)
+        if not packages:
+            return None
+    if not has_files:
+        return [fill({PACKAGES_PLACEHOLDER: packages})]
+    # A deleted file is a change, but there is nothing left to hand a tool. A
+    # name that starts with a dash would be read as an option, so it is given
+    # as a path.
+    files = [
+        f"./{path}" if path.startswith("-") else path
+        for path in owned if (cwd / path).is_file()
+    ]
+    if not files:
+        return None
+    return [
+        fill({PACKAGES_PLACEHOLDER: packages, FILES_PLACEHOLDER: files[i:i + _FILES_PER_RUN]})
+        for i in range(0, len(files), _FILES_PER_RUN)
+    ]
+
+
+def _run_one(
+    check: Any,
+    cwd: Path,
+    timeout: int,
+    *,
+    changed_scope: bool = False,
+    owned: list[str] | None = None,
+) -> CheckResult:
+    start = time.monotonic()
+    # A profile can be hand-edited or corrupted; never trust the shape.
+    if not isinstance(check, dict):
+        return CheckResult("<invalid>", repr(check), True, "failed", None,
+                           time.monotonic() - start, reason_code="invalid_check")
+    name = str(check.get("name", "<unnamed>"))
+    command = check.get("command")
+    required = bool(check.get("required", True))
+    if not isinstance(command, str):
+        return CheckResult(name, str(command), required, "failed", None,
+                           time.monotonic() - start, reason_code="invalid_command")
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        # Malformed/unclosed quotes in a hand-edited command.
+        return CheckResult(name, command, required, "failed", None,
+                           time.monotonic() - start, reason_code="invalid_command")
+    if not argv:
+        return CheckResult(name, command, required, "failed", None,
+                           time.monotonic() - start, reason_code="invalid_command")
+    timeout = _check_timeout(check, timeout)
+    if not changed_scope:
+        return _run_argv(name, command, required, argv, cwd, timeout)
+    runs = _expand_changed(argv, check, cwd, owned, timeout)
+    if runs is None:
+        return CheckResult(name, command, required, "skipped", None,
+                           time.monotonic() - start, reason_code="no_changed_files")
+    result = None
+    for run_argv in runs:
+        result = _run_argv(name, command, required, run_argv, cwd, timeout)
+        if result.status != "passed":
+            break
+    result.duration_s = time.monotonic() - start
+    return result
+
+
+def has_changed_scope(profile: Any) -> bool:
+    """Whether any check in ``profile`` runs on changed code only."""
+    if not isinstance(profile, dict):
+        return False
+    checks = profile.get("checks")
+    if not isinstance(checks, list):
+        return False
+    return any(_is_changed_scope(check, profile.get("scope")) for check in checks)
+
+
+def run_profile(
+    profile: Any,
+    repo_root: Path | str,
+    changed_files: list[str] | None = None,
+) -> ProfileRunResult:
     """Run all checks in ``profile`` rooted at ``repo_root``; compute the gate.
 
     The profile may have been hand-edited in preferences.json, so every field
-    is validated/coerced before use rather than trusted.
+    is validated/coerced before use rather than trusted. ``changed_files``
+    (posix paths relative to ``repo_root``) feeds the ``scope: "changed"``
+    checks; None means the changes are unknown, and those checks then run on
+    everything.
     """
     root = Path(repo_root)
     if not isinstance(profile, dict):
@@ -143,7 +364,6 @@ def run_profile(profile: Any, repo_root: Path | str) -> ProfileRunResult:
     working_directory = profile.get("working_directory", ".")
     if not isinstance(working_directory, str):
         working_directory = "."
-    cwd = root / working_directory
     try:
         timeout = int(profile.get("timeout_seconds", 300))
     except (TypeError, ValueError):
@@ -154,33 +374,131 @@ def run_profile(profile: Any, repo_root: Path | str) -> ProfileRunResult:
     checks = profile.get("checks", [])
     if not isinstance(checks, list):
         checks = []
-    results = []
-    for c in checks:
-        check_cwd = cwd
-        if isinstance(c, dict):
-            override = c.get("working_directory")
+
+    def directory_of(check: Any) -> str:
+        if isinstance(check, dict):
+            override = check.get("working_directory")
             if isinstance(override, str) and override:
-                check_cwd = root / override
-        results.append(_run_one(c, check_cwd, timeout))
+                return override
+        return working_directory
+
+    directories = {_normalize_directory(directory_of(c)) for c in checks if isinstance(c, dict)}
+    results = []
+    ran_unscoped = False
+    for c in checks:
+        directory = directory_of(c)
+        changed_scope = _is_changed_scope(c, profile.get("scope"))
+        owned = None
+        if changed_scope and changed_files is not None:
+            owned = _owned_files(_normalize_directory(directory), directories, changed_files)
+        elif changed_scope:
+            ran_unscoped = True
+        results.append(
+            _run_one(c, root / directory, timeout, changed_scope=changed_scope, owned=owned)
+        )
     failed_required = [
-        c.name for c in results if c.required and c.status != "passed"
+        c.name for c in results if c.required and c.status not in ("passed", "skipped")
     ]
-    verification = "failed" if failed_required else "passed"
-    return ProfileRunResult(verification, results, failed_required)
+    reason = ""
+    if failed_required:
+        verification = "failed"
+    elif results and all(c.status == "skipped" for c in results):
+        # Nothing ran, so nothing was verified: say so instead of "passed".
+        verification = "skipped"
+        reason = (
+            "no saved check applies to the changed files; "
+            "use ad hoc narrowest-meaningful checks"
+        )
+    else:
+        verification = "passed"
+    if ran_unscoped and not reason:
+        reason = "changed files unknown; the changed-code checks ran on everything"
+    return ProfileRunResult(verification, results, failed_required, reason)
+
+
+def _git(root: Path, *args: str) -> str | None:
+    try:
+        proc = subprocess.run(  # noqa: S603,S607 - fixed argv, no shell
+            ["git", *args], cwd=str(root), timeout=30, capture_output=True,
+            text=True, encoding="utf-8", errors="replace",
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _pr_base_ref(root: Path) -> str | None:
+    """``origin/<base>`` for the pull request of the checked-out branch, if gh knows it."""
+    try:
+        proc = subprocess.run(  # noqa: S603,S607 - fixed argv, no shell
+            ["gh", "pr", "view", "--json", "baseRefName", "-q", ".baseRefName"],
+            cwd=str(root), timeout=30, capture_output=True,
+            text=True, encoding="utf-8", errors="replace",
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    name = proc.stdout.strip() if proc.returncode == 0 else ""
+    return f"origin/{name}" if name else None
+
+
+def resolve_changed_files(repo_root: Path | str, base: str | None = None) -> list[str] | None:
+    """Files the pull request changes, including uncommitted and untracked ones.
+
+    Verification runs after the fix and before its commit, so the working tree
+    is compared with the merge base, not ``HEAD``. The base is ``base`` when
+    given, else the PR's base branch (``gh pr view``), else the remote's
+    default branch. None when no base can be resolved or git cannot answer.
+    """
+    root = Path(repo_root)
+    candidates = [base] if base else []
+    if not base:
+        pr_base = _pr_base_ref(root)
+        if pr_base:
+            candidates.append(pr_base)
+        default = _git(root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+        if default and default.strip():
+            candidates.append(default.strip())
+    for candidate in candidates:
+        merge_base = _git(root, "merge-base", candidate, "HEAD")
+        if not merge_base or not merge_base.strip():
+            continue
+        # --relative: paths from repo_root even when it is a subdirectory.
+        diff = _git(root, "diff", "--name-only", "--relative", "-z", merge_base.strip())
+        untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z")
+        if diff is None or untracked is None:
+            return None
+        files: list[str] = []
+        for path in (diff + untracked).split("\0"):
+            if path and path not in files:
+                files.append(path)
+        return files
+    return None
 
 
 def main(argv: list[str]) -> int:
-    """CLI: run_profile.py <owner/repo> <repo_root>.
+    """CLI: run_profile.py <owner/repo> <repo_root> [--base <ref>].
 
     Loads the saved profile for the repo, runs it, prints to_details() JSON,
     and exits 0 if verification passed / 1 if it failed. A missing, skipped,
     or empty profile prints a 'skipped' result and exits 0 (the loop falls
-    back to ad-hoc verification).
+    back to ad-hoc verification), as does a profile none of whose checks
+    applies to the changed files. ``--base`` names the ref the PR is compared
+    with for ``scope: "changed"`` checks; without it the PR's base branch is
+    asked of ``gh``.
     """
-    if len(argv) < 3:
-        print("usage: run_profile.py <owner/repo> <repo_root>", file=sys.stderr)
+    args = list(argv[1:])
+    base = None
+    if "--base" in args:
+        index = args.index("--base")
+        if index + 1 >= len(args):
+            print("usage: run_profile.py <owner/repo> <repo_root> [--base <ref>]", file=sys.stderr)
+            return 2
+        base = args[index + 1]
+        del args[index:index + 2]
+    if len(args) < 2:
+        print("usage: run_profile.py <owner/repo> <repo_root> [--base <ref>]", file=sys.stderr)
         return 2
-    repo, repo_root = argv[1], argv[2]
+    repo, repo_root = args[0], args[1]
     try:
         from judge import get_profile  # noqa: PLC0415
     except ImportError:
@@ -197,9 +515,10 @@ def main(argv: list[str]) -> int:
         print(json.dumps({"verification": "skipped",
                           "reason": "no runnable profile"}))
         return 0
-    result = run_profile(profile, repo_root)
+    changed_files = resolve_changed_files(repo_root, base) if has_changed_scope(profile) else None
+    result = run_profile(profile, repo_root, changed_files)
     print(json.dumps(result.to_details(), indent=2))
-    return 0 if result.verification == "passed" else 1
+    return 1 if result.verification == "failed" else 0
 
 
 if __name__ == "__main__":

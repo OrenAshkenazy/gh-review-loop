@@ -6,6 +6,39 @@ All notable changes to this project will be documented in this file. The format 
 
 ### Added
 
+- **Verification profiles cover every project in the repository.** Detection
+  used to look for one stack marker at the root, or for folders named
+  `tests`, and proposed a single command. It now finds every tracked
+  `go.mod`, `package.json`, `pyproject.toml`/`setup.py`/`noxfile.py` and
+  `Cargo.toml` outside a fixture tree (`testdata`, `fixtures`, `test-cases*`,
+  `vendor`, `node_modules`, …) and gives each project its own checks in its
+  own directory: a nested Go module the root's `go test ./...` never visits,
+  a web app whose tests sit beside its code. A root holding two stacks gets
+  both. Cargo workspace members are left to the workspace; more than twelve
+  projects keeps the largest and reports `projects_omitted`.
+- **Node checks use the repository's package manager.** `yarn`, `pnpm` or
+  `bun` when `packageManager` or the lockfile says so (a workspace member
+  reads the lockfile above it), `npm` otherwise. With no typecheck script, a
+  `build` script that runs `tsc` is proposed as the type gate. A test script
+  that drives a browser (Playwright, Cypress) is not proposed.
+- **"Changed code only" preset.** Offered in place of "Tests only" when it
+  differs from "All detected". Its checks carry `scope: "changed"`, and
+  `run_profile.py` runs them on the pull request's changes (the diff against
+  the PR's base, plus uncommitted and untracked files): `go test {packages}`
+  and `go vet {packages}` on the Go package folders holding a changed file,
+  `eslint {files}` on the changed files, and a project's whole suite only
+  when a changed file belongs to that project. Folders the default Go build
+  has no files in are dropped (`go list`). A check no changed file reaches is
+  `skipped`; when every check is, the run is `verification: "skipped"` with
+  a `reason`, never `passed`. Unknown changes (no resolvable base) run the
+  checks on everything and say so. `run_profile.py` takes `--base <ref>`.
+- **Per-check `timeout_seconds`**, and Go projects with a golangci-lint config
+  get a `golangci-lint run` check.
+- **`ci_suggestions`.** `detect_profile.py` lists the single-line `run:`
+  steps of the repository's pull-request workflows that read as local checks
+  (a known runner or a repository script, no expression, variable, pipe or
+  glob). They are shown beside the menu, including for an unknown stack, and
+  saved only through "Customize manually".
 - **Checks on the head are feedback.** The fetch reads the head commit's
   `statusCheckRollup` (check names, conclusions, `isRequired`, details URLs)
   and prints a `[loop] CI:` block when a check failed or is still running,

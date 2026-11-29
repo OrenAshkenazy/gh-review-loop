@@ -2,8 +2,17 @@ from __future__ import annotations
 
 import json
 
-from detect_profile import build_presets, detect, discover_git_tree_checks, main, parse_justfile_recipes
 import subprocess
+
+from detect_profile import (
+    build_presets,
+    detect,
+    discover_ci_suggestions,
+    discover_git_tree_checks,
+    discover_projects,
+    main,
+    parse_justfile_recipes,
+)
 
 
 def _names(result):
@@ -321,24 +330,29 @@ def test_no_justfile_returns_empty(tmp_path):
 
 
 def _git_repo(tmp_path, files):
+    """A git repo holding ``files``: a list of paths, or a path -> content mapping."""
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
-    for rel in files:
+    contents = files if isinstance(files, dict) else dict.fromkeys(files, "x")
+    for rel, content in contents.items():
         p = tmp_path / rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text("x")
+        p.write_text(content)
     subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
     return tmp_path
 
 
+_JEST_PACKAGE = json.dumps({"scripts": {"test": "jest"}})
+
+
 def test_git_tree_maps_test_dirs_to_nearest_marker(tmp_path):
-    _git_repo(tmp_path, [
-        "familia-ai/client/package.json",
-        "familia-ai/client/tests/test_app.js",
-        "familia-ai/scraper-svc/package.json",
-        "familia-ai/scraper-svc/src/__tests__/scrape.test.js",
-        "test-backend/pyproject.toml",
-        "test-backend/tests/test_api.py",
-    ])
+    _git_repo(tmp_path, {
+        "familia-ai/client/package.json": _JEST_PACKAGE,
+        "familia-ai/client/tests/test_app.js": "x",
+        "familia-ai/scraper-svc/package.json": _JEST_PACKAGE,
+        "familia-ai/scraper-svc/src/__tests__/scrape.test.js": "x",
+        "test-backend/pyproject.toml": "x",
+        "test-backend/tests/test_api.py": "x",
+    })
     checks = discover_git_tree_checks(tmp_path)
     by_cwd = {c["working_directory"]: c for c in checks}
     assert by_cwd["familia-ai/client"]["command"] == "npm test"
@@ -479,3 +493,428 @@ def test_git_tree_noxfile_uses_nox(tmp_path):
     assert result["stack"] == "monorepo"
     cmds = [c["command"] for c in result["candidate_checks"]]
     assert "nox" in cmds
+
+
+# --- Node package manager ----------------------------------------------------
+
+def _package(tmp_path, scripts, **extra):
+    (tmp_path / "package.json").write_text(json.dumps({"scripts": scripts, **extra}))
+
+
+def _commands(result):
+    return [c["command"] for c in result["candidate_checks"]]
+
+
+def test_node_yarn_lock_runs_scripts_with_yarn(tmp_path):
+    # A yarn-only repository (preinstall: only-allow yarn) must not be handed npm.
+    _package(tmp_path, {"test": "vitest run", "lint": "prettier --check ."})
+    (tmp_path / "yarn.lock").write_text("")
+    result = detect(tmp_path)
+    assert _commands(result) == ["yarn test", "yarn run lint"]
+    assert "yarn.lock" in result["reasons"]
+
+
+def test_node_pnpm_lock_runs_scripts_with_pnpm(tmp_path):
+    _package(tmp_path, {"test": "vitest run", "typecheck": "tsc --noEmit"})
+    (tmp_path / "pnpm-lock.yaml").write_text("")
+    assert _commands(detect(tmp_path)) == ["pnpm test", "pnpm run typecheck"]
+
+
+def test_node_bun_runs_the_test_script_not_buns_own_runner(tmp_path):
+    # `bun test` is bun's built-in runner; the package's script is `bun run test`.
+    _package(tmp_path, {"test": "vitest run"})
+    (tmp_path / "bun.lockb").write_text("")
+    assert _commands(detect(tmp_path)) == ["bun run test"]
+
+
+def test_node_package_manager_field_beats_the_lockfile(tmp_path):
+    _package(tmp_path, {"test": "jest"}, packageManager="pnpm@9.1.0")
+    (tmp_path / "yarn.lock").write_text("")
+    assert _commands(detect(tmp_path)) == ["pnpm test"]
+
+
+def test_node_without_a_lockfile_stays_on_npm(tmp_path):
+    _package(tmp_path, {"test": "jest"})
+    assert _commands(detect(tmp_path)) == ["npm test"]
+
+
+def test_node_workspace_member_uses_the_lockfile_above_it(tmp_path):
+    # A workspace member has no lockfile of its own; the repository's decides.
+    _git_repo(tmp_path, {
+        "yarn.lock": "",
+        "apps/web/package.json": _JEST_PACKAGE,
+        "apps/api/package.json": _JEST_PACKAGE,
+    })
+    assert set(_commands(detect(tmp_path))) == {"yarn test"}
+
+
+def test_node_lockfile_outside_the_repository_is_ignored(tmp_path):
+    (tmp_path / "yarn.lock").write_text("")  # above the repository root
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git_repo(repo, {"package.json": _JEST_PACKAGE})
+    assert _commands(detect(repo)) == ["npm test"]
+
+
+def test_node_build_that_compiles_typescript_is_the_type_gate(tmp_path):
+    # No typecheck script: `tsc -b && vite build` is where type errors surface.
+    _package(tmp_path, {"test": "vitest run", "build": "tsc -b && vite build"})
+    (tmp_path / "yarn.lock").write_text("")
+    result = detect(tmp_path)
+    assert _names(result) == ["tests", "build"]
+    assert _commands(result) == ["yarn test", "yarn run build"]
+
+
+def test_node_typecheck_script_is_preferred_over_the_build(tmp_path):
+    _package(tmp_path, {"build": "tsc && vite build", "type-check": "tsc --noEmit"})
+    result = detect(tmp_path)
+    assert _names(result) == ["typecheck"]
+    assert _commands(result) == ["npm run type-check"]
+
+
+def test_node_build_without_typescript_is_not_a_check(tmp_path):
+    _package(tmp_path, {"test": "jest", "build": "webpack"})
+    assert _names(detect(tmp_path)) == ["tests"]
+
+
+def test_node_browser_test_script_is_not_a_check(tmp_path):
+    # Playwright needs a running app; it cannot run between a fix and a push.
+    _package(tmp_path, {"test": "playwright test", "lint": "eslint ."})
+    assert _names(detect(tmp_path)) == ["lint"]
+
+
+def test_node_eslint_lint_can_run_on_changed_files(tmp_path):
+    _package(tmp_path, {"lint": "eslint . --ext ts,tsx --max-warnings 0"})
+    (tmp_path / "yarn.lock").write_text("")
+    lint = detect(tmp_path)["candidate_checks"][0]
+    assert lint["command"] == "yarn run lint"
+    assert lint["changed_command"] == "yarn run eslint {files}"
+    assert ".tsx" in lint["extensions"]
+
+
+def test_node_non_eslint_lint_has_no_changed_command(tmp_path):
+    _package(tmp_path, {"lint": "biome check ."})
+    assert "changed_command" not in detect(tmp_path)["candidate_checks"][0]
+
+
+# --- Go ----------------------------------------------------------------------
+
+def test_go_checks_can_run_on_changed_packages(tmp_path):
+    (tmp_path / "go.mod").write_text("module x\n")
+    checks = detect(tmp_path)["candidate_checks"]
+    assert [c["changed_command"] for c in checks] == ["go test {packages}", "go vet {packages}"]
+
+
+def test_go_golangci_config_adds_a_lint_check(tmp_path):
+    (tmp_path / "go.mod").write_text("module x\n")
+    (tmp_path / ".golangci.yml").write_text("version: '2'\n")
+    result = detect(tmp_path)
+    assert _names(result) == ["tests", "vet", "lint"]
+    lint = result["candidate_checks"][2]
+    assert lint["command"] == "golangci-lint run ./..."
+    assert lint["changed_command"] == "golangci-lint run {packages}"
+    assert lint["required"] is False
+    assert ".golangci.yml" in result["reasons"]
+
+
+# --- project discovery -------------------------------------------------------
+
+def test_projects_are_found_by_marker_not_by_test_folder(tmp_path):
+    # A web app whose tests sit beside the code (no tests/ folder) and a nested
+    # Go module the root's `go test ./...` never visits.
+    _git_repo(tmp_path, {
+        "go.mod": "module x\n",
+        "main.go": "package main\n",
+        "gui/package.json": json.dumps({"scripts": {"test": "vitest run"}}),
+        "gui/yarn.lock": "",
+        "gui/src/App.test.tsx": "x",
+        "tools/gen/go.mod": "module gen\n",
+        "tools/gen/main.go": "package main\n",
+    })
+    assert discover_projects(tmp_path) == ([".", "gui", "tools/gen"], 0)
+    result = detect(tmp_path)
+    assert result["stack"] == "monorepo"
+    by_name = {c["name"]: c for c in result["candidate_checks"]}
+    assert by_name["root"]["command"] == "go test ./..."
+    assert by_name["root-vet"]["working_directory"] == "."
+    assert by_name["gui"]["command"] == "yarn test"
+    assert by_name["gui"]["working_directory"] == "gui"
+    assert by_name["tools-gen"]["command"] == "go test ./..."
+
+
+def test_fixture_projects_are_not_projects(tmp_path):
+    _git_repo(tmp_path, {
+        "go.mod": "module x\n",
+        "internal/scan/testdata/sample/go.mod": "module sample\n",
+        "e2e/test-cases-src/case-01/package.json": _JEST_PACKAGE,
+        "test-repos/acme/pyproject.toml": "x",
+        "vendor/dep/go.mod": "module dep\n",
+        "web/node_modules/pkg/package.json": _JEST_PACKAGE,
+        ".github/actions/tool/package.json": _JEST_PACKAGE,
+        "fixtures/app/Cargo.toml": "[package]\n",
+    })
+    assert discover_projects(tmp_path) == (["."], 0)
+    assert detect(tmp_path)["stack"] == "go"
+
+
+def test_single_root_project_keeps_its_stack_checks(tmp_path):
+    # A git repository with one project at the root is the single-stack case:
+    # the lint check is not lost to a one-command monorepo result.
+    _git_repo(tmp_path, {
+        "pyproject.toml": "[project]\ndependencies = ['ruff']\n",
+        "tests/test_a.py": "x",
+    })
+    result = detect(tmp_path)
+    assert result["stack"] == "python"
+    assert _names(result) == ["tests", "lint"]
+
+
+def test_two_stacks_at_the_root_are_both_checked(tmp_path):
+    _git_repo(tmp_path, {
+        "go.mod": "module x\n",
+        "package.json": _JEST_PACKAGE,
+    })
+    result = detect(tmp_path)
+    assert result["stack"] == "monorepo"
+    assert {c["name"]: c["command"] for c in result["candidate_checks"]} == {
+        "root-node": "npm test",
+        "root-go": "go test ./...",
+        "root-go-vet": "go vet ./...",
+    }
+
+
+def test_project_without_checks_is_left_out(tmp_path):
+    # A package.json with no test, lint or build script has nothing to run.
+    _git_repo(tmp_path, {
+        "go.mod": "module x\n",
+        "grammars/cmake/package.json": json.dumps({"name": "tree-sitter-cmake"}),
+    })
+    result = detect(tmp_path)
+    assert {c["working_directory"] for c in result["candidate_checks"]} == {"."}
+
+
+def test_cargo_workspace_members_are_left_to_the_workspace(tmp_path):
+    _git_repo(tmp_path, {
+        "Cargo.toml": "[workspace]\nmembers = ['crates/*']\n",
+        "crates/a/Cargo.toml": "[package]\nname='a'\n",
+        "crates/b/Cargo.toml": "[package]\nname='b'\n",
+    })
+    assert discover_projects(tmp_path) == (["."], 0)
+    assert detect(tmp_path)["stack"] == "rust"
+
+
+def test_workspace_member_with_another_stack_keeps_only_that_stack(tmp_path):
+    _git_repo(tmp_path, {
+        "Cargo.toml": "[workspace]\nmembers = ['crates/*']\n",
+        "crates/bindings/Cargo.toml": "[package]\nname='bindings'\n",
+        "crates/bindings/package.json": _JEST_PACKAGE,
+    })
+    result = detect(tmp_path)
+    assert {c["name"]: c["command"] for c in result["candidate_checks"]} == {
+        "root": "cargo test",
+        "root-lint": "cargo clippy",
+        "crates-bindings": "npm test",
+    }
+
+
+def test_too_many_projects_keeps_the_largest_and_says_so(tmp_path):
+    files = {"go.mod": "module x\n"}
+    for i in range(15):
+        files[f"samples/s{i:02d}/go.mod"] = "module s\n"
+    for i in range(3):  # the one real sub-project is the largest
+        files[f"service/pkg/f{i}.go"] = "package pkg\n"
+    files["service/go.mod"] = "module service\n"
+    _git_repo(tmp_path, files)
+    projects, omitted = discover_projects(tmp_path)
+    assert len(projects) == 12 and omitted == 5
+    assert projects[0] == "." and "service" in projects
+    assert detect(tmp_path)["projects_omitted"] == 5
+
+
+# --- "Changed code only" preset ----------------------------------------------
+
+def test_changed_preset_scopes_each_check_to_the_pr(tmp_path):
+    (tmp_path / "go.mod").write_text("module x\n")
+    presets = build_presets(detect(tmp_path)["candidate_checks"])
+    assert _labels(presets) == [
+        "All detected — go test ./... + go vet ./...",
+        "Changed code only — go test <changed packages> + go vet <changed packages>",
+        "Skip — use ad-hoc verification",
+        "Customize manually",
+    ]
+    assert presets[0]["checks"] == [
+        {"name": "tests", "command": "go test ./...", "required": True},
+        {"name": "vet", "command": "go vet ./...", "required": True},
+    ]
+    assert presets[1]["source"] == "confirmed"
+    assert presets[1]["checks"] == [
+        {"name": "tests", "command": "go test {packages}", "required": True, "scope": "changed"},
+        {"name": "vet", "command": "go vet {packages}", "required": True, "scope": "changed"},
+    ]
+
+
+def test_changed_preset_carries_extensions_and_whole_project_checks(tmp_path):
+    _package(tmp_path, {"test": "vitest run", "lint": "eslint ."})
+    changed = build_presets(detect(tmp_path)["candidate_checks"])[1]
+    assert changed["label"] == "Changed code only — npm test + npx eslint <changed files>"
+    tests, lint = changed["checks"]
+    # No placeholder: the whole suite runs, but only when the project changed.
+    assert tests == {"name": "tests", "command": "npm test", "required": True, "scope": "changed"}
+    assert lint["command"] == "npx eslint {files}" and lint["scope"] == "changed"
+    assert ".ts" in lint["extensions"]
+
+
+def test_changed_preset_offered_when_checks_span_directories():
+    candidates = [
+        {"name": "api", "command": "pytest", "working_directory": "api", "required": True},
+        {"name": "web", "command": "npm test", "working_directory": "web", "required": True},
+    ]
+    presets = build_presets(candidates)
+    assert len(presets) == 4
+    assert presets[1]["label"] == "Changed code only — pytest + npm test"
+    assert [c["working_directory"] for c in presets[1]["checks"]] == ["api", "web"]
+    assert all(c["scope"] == "changed" for c in presets[1]["checks"])
+
+
+def test_long_check_lists_are_summarized_in_the_label():
+    candidates = [
+        {"name": f"m{i}", "command": "go test ./...", "working_directory": f"m{i}",
+         "changed_command": "go test {packages}", "required": True}
+        for i in range(5)
+    ]
+    presets = build_presets(candidates)
+    assert presets[0]["label"] == "All detected — 5 checks (go test ./..., go test ./..., …)"
+    assert presets[1]["label"].startswith("Changed code only — 5 checks (go test <changed packages>")
+    assert len(presets[0]["checks"]) == 5
+
+
+# --- CI suggestions ----------------------------------------------------------
+
+_WORKFLOW = """\
+name: Checks
+on:
+  pull_request:
+    branches: [main]
+jobs:
+  guards:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install
+        run: yarn install --frozen-lockfile
+      - name: Self-test
+        run: scripts/ci/self-test.sh
+      - name: Test the guard
+        run: go test ./cmd/schema-guard/
+      - name: Needs the PR's base
+        env:
+          BASE_REF: origin/${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          scripts/ci/check-locks.sh "$BASE_REF"
+      - name: Uses a variable
+        run: scripts/ci/check.sh $BASE_REF
+      - name: Pipes
+        run: go test ./... | tee out.txt
+      - name: Globs
+        run: python3 scripts/ci/report.py results/*/out.json
+      - name: Web tests
+        working-directory: gui
+        run: yarn test
+      - name: Not a check
+        run: echo done
+"""
+
+
+def _workflow(tmp_path, text, name="check.yml"):
+    directory = tmp_path / ".github" / "workflows"
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / name).write_text(text)
+
+
+def test_ci_suggestions_are_the_runnable_pull_request_steps(tmp_path):
+    _workflow(tmp_path, _WORKFLOW)
+    assert discover_ci_suggestions(tmp_path) == [
+        {"command": "scripts/ci/self-test.sh", "workflow": "check.yml", "working_directory": "."},
+        {"command": "go test ./cmd/schema-guard/", "workflow": "check.yml",
+         "working_directory": "."},
+        {"command": "yarn test", "workflow": "check.yml", "working_directory": "gui"},
+    ]
+
+
+def test_ci_suggestions_skip_what_detection_already_proposes(tmp_path):
+    _workflow(tmp_path, _WORKFLOW)
+    commands = [s["command"] for s in discover_ci_suggestions(
+        tmp_path, ["go test ./cmd/schema-guard/"]
+    )]
+    assert commands == ["scripts/ci/self-test.sh", "yarn test"]
+
+
+def test_ci_suggestions_treat_a_package_managers_run_as_optional(tmp_path):
+    # Detection proposes `yarn run build`; the workflow's `yarn build` is the same check.
+    _workflow(tmp_path, "on:\n  pull_request:\njobs:\n  t:\n    steps:\n      - run: yarn build\n")
+    assert discover_ci_suggestions(tmp_path, ["yarn run build"]) == []
+
+
+def test_ci_suggestions_leave_out_paths_outside_the_checkout(tmp_path):
+    _workflow(tmp_path, (
+        "on:\n  pull_request:\njobs:\n  t:\n    steps:\n"
+        "      - run: go build -o /tmp/tool.exe ./cmd/tool\n"
+        "      - run: go build ./...\n"
+    ))
+    assert [s["command"] for s in discover_ci_suggestions(tmp_path)] == ["go build ./..."]
+
+
+def test_ci_suggestions_ignore_workflows_that_do_not_run_on_pull_requests(tmp_path):
+    _workflow(tmp_path, "on:\n  push:\n    branches: [main]\njobs:\n  t:\n    steps:\n      - run: make test\n")
+    assert discover_ci_suggestions(tmp_path) == []
+
+
+def test_ci_suggestions_read_the_inline_trigger_forms(tmp_path):
+    _workflow(tmp_path, "on: [push, pull_request]\njobs:\n  t:\n    steps:\n      - run: make test\n")
+    assert [s["command"] for s in discover_ci_suggestions(tmp_path)] == ["make test"]
+
+
+def test_ci_suggestions_refuse_a_directory_outside_the_repository(tmp_path):
+    _workflow(tmp_path, (
+        "on:\n  pull_request:\njobs:\n  t:\n    steps:\n"
+        "      - run: make test\n        working-directory: ../other\n"
+        "      - run: make lint\n        working-directory: ${{ matrix.dir }}\n"
+    ))
+    assert discover_ci_suggestions(tmp_path) == []
+
+
+def test_ci_suggestions_skip_a_workflow_with_default_directories(tmp_path):
+    # defaults.run.working-directory moves every step; a step's own directory
+    # cannot be read without a YAML parser, so nothing is suggested.
+    _workflow(tmp_path, (
+        "on:\n  pull_request:\ndefaults:\n  run:\n    working-directory: gui\n"
+        "jobs:\n  t:\n    steps:\n      - run: yarn test\n"
+    ))
+    assert discover_ci_suggestions(tmp_path) == []
+
+
+def test_ci_suggestions_drop_a_trailing_comment(tmp_path):
+    _workflow(tmp_path, "on:\n  pull_request:\njobs:\n  t:\n    steps:\n      - run: make test  # the unit suite\n")
+    assert [s["command"] for s in discover_ci_suggestions(tmp_path)] == ["make test"]
+
+
+def test_ci_suggestions_are_capped(tmp_path):
+    steps = "".join(f"      - run: make test-{i}\n" for i in range(20))
+    _workflow(tmp_path, "on:\n  pull_request:\njobs:\n  t:\n    steps:\n" + steps)
+    assert len(discover_ci_suggestions(tmp_path)) == 8
+
+
+def test_ci_suggestions_absent_without_workflows(tmp_path):
+    assert discover_ci_suggestions(tmp_path) == []
+
+
+def test_main_output_carries_ci_suggestions_even_for_an_unknown_stack(tmp_path, capsys):
+    # A repository of SQL migrations has no stack marker; its guards are what
+    # its own workflow runs.
+    _workflow(tmp_path, _WORKFLOW)
+    assert main(["detect_profile.py", str(tmp_path)]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["stack"] == "unknown" and payload["presets"] == []
+    assert payload["ci_suggestions"][0]["command"] == "scripts/ci/self-test.sh"
