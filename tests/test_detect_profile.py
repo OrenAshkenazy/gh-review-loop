@@ -4,6 +4,8 @@ import json
 
 import subprocess
 
+import pytest
+
 from detect_profile import (
     build_presets,
     detect,
@@ -584,12 +586,44 @@ def test_node_browser_test_script_is_not_a_check(tmp_path):
 
 
 def test_node_eslint_lint_can_run_on_changed_files(tmp_path):
-    _package(tmp_path, {"lint": "eslint . --ext ts,tsx --max-warnings 0"})
+    # Only the target changes: --max-warnings 0 is the lint policy, and a
+    # warning in a changed file must fail the narrowed check as it fails the script.
+    _package(tmp_path, {"lint": "eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 0"})
     (tmp_path / "yarn.lock").write_text("")
     lint = detect(tmp_path)["candidate_checks"][0]
     assert lint["command"] == "yarn run lint"
-    assert lint["changed_command"] == "yarn run eslint {files}"
-    assert ".tsx" in lint["extensions"]
+    assert lint["changed_command"] == (
+        "yarn run eslint --ext ts,tsx --report-unused-disable-directives --max-warnings 0 {files}"
+    )
+    assert lint["extensions"] == [".ts", ".tsx"]  # what --ext names
+
+
+def test_node_eslint_without_options_lints_the_default_extensions(tmp_path):
+    _package(tmp_path, {"lint": "eslint src"})
+    lint = detect(tmp_path)["candidate_checks"][0]
+    assert lint["changed_command"] == "npx eslint {files}"
+    assert ".js" in lint["extensions"] and ".tsx" in lint["extensions"]
+
+
+def test_node_eslint_option_with_equals_is_kept(tmp_path):
+    _package(tmp_path, {"lint": "eslint --max-warnings=0 --config=eslint.ci.js ."})
+    lint = detect(tmp_path)["candidate_checks"][0]
+    assert lint["changed_command"] == "npx eslint --max-warnings=0 --config=eslint.ci.js {files}"
+
+
+@pytest.mark.parametrize("script", [
+    "eslint . && prettier --check .",     # a second checker the narrowed command would drop
+    "eslint . --fix",                      # not a known read-only option
+    "eslint . --some-future-option x",     # may take a value: cannot tell operand from value
+    "cross-env CI=1 eslint .",             # not a plain ESLint call
+    "eslint . --max-warnings",             # value missing
+    "eslint 'unterminated",
+])
+def test_node_lint_script_that_cannot_be_narrowed_stays_whole(tmp_path, script):
+    _package(tmp_path, {"lint": script})
+    lint = detect(tmp_path)["candidate_checks"][0]
+    assert lint["command"] == "npm run lint"
+    assert "changed_command" not in lint
 
 
 def test_node_non_eslint_lint_has_no_changed_command(tmp_path):
@@ -689,8 +723,8 @@ def test_project_without_checks_is_left_out(tmp_path):
         "go.mod": "module x\n",
         "grammars/cmake/package.json": json.dumps({"name": "tree-sitter-cmake"}),
     })
-    result = detect(tmp_path)
-    assert {c["working_directory"] for c in result["candidate_checks"]} == {"."}
+    assert discover_projects(tmp_path) == (["."], 0)
+    assert detect(tmp_path)["stack"] == "go"
 
 
 def test_cargo_workspace_members_are_left_to_the_workspace(tmp_path):
@@ -703,7 +737,17 @@ def test_cargo_workspace_members_are_left_to_the_workspace(tmp_path):
     assert detect(tmp_path)["stack"] == "rust"
 
 
-def test_workspace_member_with_another_stack_keeps_only_that_stack(tmp_path):
+def test_workspace_root_runs_every_member(tmp_path):
+    # Plain `cargo test` at a root that is also a package runs that package only.
+    (tmp_path / "Cargo.toml").write_text(
+        "[package]\nname='app'\n\n[workspace]\nmembers = ['crates/*']\n"
+    )
+    assert _commands(detect(tmp_path)) == ["cargo test --workspace", "cargo clippy --workspace"]
+
+
+def test_workspace_member_that_is_also_another_project_keeps_its_rust_checks(tmp_path):
+    # Its directory owns its files (the Node check lives there), so the
+    # root's Cargo check would never see a Rust change in it.
     _git_repo(tmp_path, {
         "Cargo.toml": "[workspace]\nmembers = ['crates/*']\n",
         "crates/bindings/Cargo.toml": "[package]\nname='bindings'\n",
@@ -711,10 +755,25 @@ def test_workspace_member_with_another_stack_keeps_only_that_stack(tmp_path):
     })
     result = detect(tmp_path)
     assert {c["name"]: c["command"] for c in result["candidate_checks"]} == {
-        "root": "cargo test",
-        "root-lint": "cargo clippy",
-        "crates-bindings": "npm test",
+        "root": "cargo test --workspace",
+        "root-lint": "cargo clippy --workspace",
+        "crates-bindings-node": "npm test",
+        "crates-bindings-rust": "cargo test",
+        "crates-bindings-rust-lint": "cargo clippy",
     }
+
+
+def test_crates_the_workspace_does_not_run_keep_their_own_checks(tmp_path):
+    _git_repo(tmp_path, {
+        "Cargo.toml": (
+            "[workspace]\nmembers = [\n  'crates/*',\n]\nexclude = ['crates/experimental']\n\n"
+            "[workspace.package]\nedition = '2021'\n"
+        ),
+        "crates/core/Cargo.toml": "[package]\nname='core'\n",
+        "crates/experimental/Cargo.toml": "[package]\nname='experimental'\n",  # excluded
+        "tools/bench/Cargo.toml": "[package]\nname='bench'\n",                 # not listed
+    })
+    assert discover_projects(tmp_path) == ([".", "crates/experimental", "tools/bench"], 0)
 
 
 def test_too_many_projects_keeps_the_largest_and_says_so(tmp_path):
@@ -918,3 +977,112 @@ def test_main_output_carries_ci_suggestions_even_for_an_unknown_stack(tmp_path, 
     payload = json.loads(capsys.readouterr().out)
     assert payload["stack"] == "unknown" and payload["presets"] == []
     assert payload["ci_suggestions"][0]["command"] == "scripts/ci/self-test.sh"
+
+
+
+# --- review follow-ups: configuration above a nested project -------------------
+
+def test_workspace_member_reads_the_roots_package_manager_field(tmp_path):
+    # No lockfile is committed; the root's packageManager is the only signal.
+    _git_repo(tmp_path, {
+        "package.json": json.dumps({"packageManager": "yarn@4.1.0", "workspaces": ["packages/*"]}),
+        "packages/a/package.json": _JEST_PACKAGE,
+        "packages/b/package.json": _JEST_PACKAGE,
+    })
+    assert set(_commands(detect(tmp_path))) == {"yarn test"}
+
+
+def test_deeply_nested_member_still_finds_the_repository_lockfile(tmp_path):
+    deep = "a/b/c/d/e/f/g/h/i/pkg"
+    _git_repo(tmp_path, {
+        "pnpm-lock.yaml": "",
+        f"{deep}/package.json": _JEST_PACKAGE,
+        "other/package.json": _JEST_PACKAGE,
+    })
+    assert set(_commands(detect(tmp_path))) == {"pnpm test"}
+
+
+def test_uv_workspace_member_runs_through_uv(tmp_path):
+    _git_repo(tmp_path, {
+        "uv.lock": "",
+        "services/api/pyproject.toml": "[project]\n",
+        "services/worker/pyproject.toml": "[project]\n",
+    })
+    assert set(_commands(detect(tmp_path))) == {"uv run pytest"}
+
+
+def test_nested_go_module_is_linted_with_the_repositorys_config(tmp_path):
+    _git_repo(tmp_path, {
+        "go.mod": "module x\n",
+        ".golangci.yml": "version: '2'\n",
+        "tools/gen/go.mod": "module gen\n",
+    })
+    by_name = {c["name"]: c["command"] for c in detect(tmp_path)["candidate_checks"]}
+    assert by_name["root-lint"] == by_name["tools-gen-lint"] == "golangci-lint run ./..."
+
+
+def test_root_driven_by_nox_alone_is_still_detected(tmp_path):
+    # No pyproject.toml, and the test folder is not named `tests`.
+    _git_repo(tmp_path, {"noxfile.py": "", "test/test_unit.py": "x"})
+    result = detect(tmp_path)
+    assert result["stack"] == "python"
+    assert _commands(result) == ["nox"]
+
+
+def test_marker_under_a_non_ascii_path_is_found(tmp_path):
+    # Without -z git quotes the path, and its basename no longer reads as go.mod.
+    _git_repo(tmp_path, {"go.mod": "module x\n", "tools/café/go.mod": "module cafe\n"})
+    assert discover_projects(tmp_path) == ([".", "tools/café"], 0)
+
+
+def test_projects_with_nothing_to_run_do_not_take_the_caps_places(tmp_path):
+    files = {"svc/go.mod": "module svc\n", "svc/main.go": "package main\n"}
+    for i in range(14):  # larger, but no test, lint or build script
+        files[f"grammars/g{i:02d}/package.json"] = json.dumps({"name": f"g{i}"})
+        for j in range(4):
+            files[f"grammars/g{i:02d}/src/f{j}.js"] = "x"
+    _git_repo(tmp_path, files)
+    assert discover_projects(tmp_path) == (["svc"], 0)
+    assert _commands(detect(tmp_path))[0] == "go test ./..."
+
+
+# --- review follow-ups: CI suggestions -------------------------------------------
+
+def _steps(tmp_path, *steps):
+    _workflow(tmp_path, "on:\n  pull_request:\njobs:\n  t:\n    steps:\n" + "".join(steps))
+    return discover_ci_suggestions
+
+
+def test_ci_suggestions_include_uv_and_poetry_runs(tmp_path):
+    found = _steps(tmp_path, "      - run: uv run pytest -q\n", "      - run: poetry run ruff check .\n",
+                   "      - run: poetry install\n")(tmp_path)
+    assert [s["command"] for s in found] == ["uv run pytest -q", "poetry run ruff check ."]
+
+
+def test_ci_suggestions_read_a_wholly_quoted_command(tmp_path):
+    found = _steps(tmp_path, "      - run: 'make test'  # the unit suite\n")(tmp_path)
+    assert [s["command"] for s in found] == ["make test"]
+
+
+def test_ci_suggestions_skip_a_hash_they_cannot_place(tmp_path):
+    # Comment or argument? Cutting at the # would leave an unbalanced quote.
+    found = _steps(
+        tmp_path,
+        "      - run: python scripts/check.py --label \"a # b\"\n",
+        "      - run: 'python scripts/check.py --label \"a # b\"'\n",
+    )(tmp_path)
+    assert found == []
+
+
+def test_ci_suggestion_in_another_directory_is_not_a_duplicate(tmp_path):
+    find = _steps(tmp_path, "      - run: npm test\n        working-directory: integration\n",
+                  "      - run: npm test\n        working-directory: web\n")
+    assert [s["working_directory"] for s in find(tmp_path, [("npm test", "web")])] == ["integration"]
+    assert find(tmp_path, ["npm test"]) == []  # a bare command is known anywhere
+
+
+@pytest.mark.parametrize("directory", ["C:\\\\tools", "\\\\\\\\server\\\\share", "D:/work", "~/checkout", "a/../../b"])
+def test_ci_suggestions_refuse_directories_outside_the_checkout_on_any_platform(tmp_path, directory):
+    found = _steps(tmp_path, f"      - run: make test\n        working-directory: {directory}\n")(tmp_path)
+    assert found == []
+

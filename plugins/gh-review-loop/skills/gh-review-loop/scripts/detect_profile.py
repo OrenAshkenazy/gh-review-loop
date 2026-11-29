@@ -7,8 +7,10 @@ persistence and prose-reconciliation happen in the agent/judge layers.
 """
 from __future__ import annotations
 
+import fnmatch
 import json
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -45,7 +47,35 @@ def _python_runner(dir: Path) -> str:
         return "uv run pytest"
     if (dir / "poetry.lock").is_file():
         return "poetry run pytest"
+    # A uv workspace keeps one lockfile at its root for every member.
+    if _find_upward(dir, ("uv.lock",)) is not None:
+        return "uv run pytest"
     return "pytest"
+
+
+def _repo_chain(start: Path) -> list[Path]:
+    """``start`` and its ancestors up to the repository root; only ``start`` outside a repository.
+
+    The boundary is the directory holding ``.git``, so a file above the
+    repository (a stray lockfile in a home directory) decides nothing.
+    """
+    chain = [start]
+    current = start
+    while not (current / ".git").exists():
+        if current.parent == current:
+            return [start]
+        current = current.parent
+        chain.append(current)
+    return chain
+
+
+def _find_upward(start: Path, names: Any) -> Path | None:
+    """The nearest file named one of ``names`` in ``start`` or an ancestor inside the repository."""
+    for directory in _repo_chain(start):
+        for name in names:
+            if (directory / name).is_file():
+                return directory / name
+    return None
 
 
 def _recipe_name_matches(name: str) -> bool:
@@ -149,7 +179,9 @@ _ESLINT_EXTENSIONS = [".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".ct
 def _tracked_files(root: Path) -> list[str]:
     try:
         proc = subprocess.run(  # noqa: S603,S607 - fixed argv, no shell
-            ["git", "ls-files"],
+            # -z: a path with a non-ASCII or special character is not quoted,
+            # so its basename still reads as the marker it is.
+            ["git", "ls-files", "-z"],
             cwd=str(root),
             capture_output=True,
             text=True,
@@ -161,7 +193,7 @@ def _tracked_files(root: Path) -> list[str]:
         return []
     if proc.returncode != 0:
         return []
-    return [ln for ln in proc.stdout.splitlines() if ln]
+    return [path for path in proc.stdout.split("\0") if path]
 
 
 def _is_fixture_path(parts: tuple[str, ...]) -> bool:
@@ -174,10 +206,12 @@ def discover_projects(root: Path | str) -> tuple[list[str], int]:
 
     A project is a directory holding a marker file (``_PROJECT_MARKERS``) that
     is not inside a fixture tree. Directories are relative to ``root`` in posix
-    form, ``"."`` for the root itself, root first and then by path. Members of
-    a Cargo workspace are left to the workspace root, whose ``cargo test``
-    already runs them. More than ``_MAX_PROJECTS`` keeps the ones with the
-    most tracked files. Returns ``([], 0)`` outside a git repository.
+    form, ``"."`` for the root itself, root first and then by path. A crate
+    its Cargo workspace lists as a member is left to the workspace root,
+    whose ``cargo test --workspace`` runs it. A project that yields no check
+    (a package.json with no test, lint or build script) is not one. More
+    than ``_MAX_PROJECTS`` keeps the ones with the most tracked files.
+    Returns ``([], 0)`` outside a git repository.
     """
     root = Path(root)
     tracked = _tracked_files(root)
@@ -189,10 +223,14 @@ def discover_projects(root: Path | str) -> tuple[list[str], int]:
         sizes.setdefault(path.parent.as_posix(), 0)
     if not sizes:
         return [], 0
+    candidates = set(sizes)
     for directory in list(sizes):
-        # A crate that is only a workspace member has no checks of its own.
-        if not _project_stacks(root, directory, sizes):
+        # Before the cap, so a project with nothing to run cannot take the
+        # place of one that has.
+        if not _project_checks(root, directory, candidates):
             del sizes[directory]
+    if not sizes:
+        return [], 0
     for rel in tracked:
         parts = Path(rel).parts[:-1]
         if _is_fixture_path(parts):
@@ -223,14 +261,47 @@ def _owning_directory(directory: str, candidates: Any) -> str | None:
         current = current.rpartition("/")[0] or "."
 
 
-def _is_cargo_workspace(cargo_toml: Path) -> bool:
+def _cargo_workspace(cargo_toml: Path) -> tuple[list[str], list[str]] | None:
+    """``(members, exclude)`` of a Cargo workspace manifest; None when it is not one.
+
+    Read with patterns, not a TOML parser (none in the standard library
+    before 3.11): the ``[workspace]`` table's two string arrays.
+    """
     if not cargo_toml.is_file():
-        return False
+        return None
     try:
         text = cargo_toml.read_text(encoding="utf-8", errors="replace")
     except (OSError, ValueError):
+        return None
+    table = re.search(r"^\[workspace\][^\n]*\n(?P<body>.*?)(?=^\[|\Z)", text, re.MULTILINE | re.DOTALL)
+    if not table:
+        return None
+
+    def strings(key: str) -> list[str]:
+        array = re.search(rf"^\s*{key}\s*=\s*\[(?P<items>.*?)\]", table.group("body"), re.MULTILINE | re.DOTALL)
+        if not array:
+            return []
+        return [item.strip("/") for item in re.findall(r"[\"']([^\"']+)[\"']", array.group("items"))]
+
+    return strings("members"), strings("exclude")
+
+
+def _is_cargo_workspace(cargo_toml: Path) -> bool:
+    return _cargo_workspace(cargo_toml) is not None
+
+
+def _is_workspace_member(root: Path, directory: str, workspace: str) -> bool:
+    """Whether crate ``directory`` is a member the workspace at ``workspace`` lists."""
+    if not _is_inside(directory, workspace):
         return False
-    return bool(re.search(r"^\[workspace\]", text, re.MULTILINE))
+    listed = _cargo_workspace(root / workspace / "Cargo.toml")
+    if listed is None:
+        return False
+    members, exclude = listed
+    relative = directory if workspace == "." else directory[len(workspace) + 1:]
+    if any(relative == path or relative.startswith(path + "/") for path in exclude):
+        return False
+    return any(fnmatch.fnmatchcase(relative, pattern) for pattern in members)
 
 
 def _stacks_in(directory: Path) -> list[str]:
@@ -250,16 +321,34 @@ def _stacks_in(directory: Path) -> list[str]:
 def _project_stacks(root: Path, directory: str, projects: Any) -> list[str]:
     """The stacks to check in project ``directory``.
 
-    A crate below a Cargo workspace among ``projects`` is that workspace's
-    member: the workspace root's ``cargo test`` already runs it.
+    A crate that a Cargo workspace among ``projects`` lists as a member, and
+    that holds no other stack, is left to the workspace root's ``cargo test
+    --workspace``. A crate the workspace excludes or does not list keeps its
+    own checks, and so does a member that is also another stack's project:
+    its directory owns its files, so the root's check would never see a
+    change there.
     """
     stacks = _stacks_in(root / directory)
-    if "rust" in stacks and any(
-        _is_inside(directory, other) and _is_cargo_workspace(root / other / "Cargo.toml")
-        for other in projects
+    if stacks == ["rust"] and any(
+        _is_workspace_member(root, directory, other) for other in projects
     ):
-        stacks.remove("rust")
+        return []
     return stacks
+
+
+def _project_checks(root: Path, directory: str, projects: Any) -> list[dict[str, Any]]:
+    """The checks of project ``directory``, named for it and carrying its ``working_directory``."""
+    stacks = _project_stacks(root, directory, projects)
+    slug = directory.replace("/", "-") if directory != "." else "root"
+    checks: list[dict[str, Any]] = []
+    for stack in stacks:
+        prefix = f"{slug}-{stack}" if len(stacks) > 1 else slug
+        for check in _STACK_DETECTORS[stack](root / directory)["candidate_checks"]:
+            named = dict(check)
+            named["name"] = prefix if check["name"] == "tests" else f"{prefix}-{check['name']}"
+            named["working_directory"] = directory
+            checks.append(named)
+    return checks
 
 
 def discover_git_tree_checks(root: Path | str) -> list[dict[str, Any]]:
@@ -267,23 +356,14 @@ def discover_git_tree_checks(root: Path | str) -> list[dict[str, Any]]:
 
     Every project gets what its own stack detector emits (tests, and lint,
     vet or a typecheck where the project has them), so a nested Go module or a
-    web app beside a Go service is verified with its own commands. A project
-    whose stack yields no check (a package.json with no test, lint or build
-    script) is left out. Returns ``[]`` outside a git repo.
+    web app beside a Go service is verified with its own commands. Returns
+    ``[]`` outside a git repo.
     """
     root = Path(root)
     projects, _dropped = discover_projects(root)
     checks: list[dict[str, Any]] = []
     for directory in projects:
-        stacks = _project_stacks(root, directory, projects)
-        slug = directory.replace("/", "-") if directory != "." else "root"
-        for stack in stacks:
-            prefix = f"{slug}-{stack}" if len(stacks) > 1 else slug
-            for check in _STACK_DETECTORS[stack](root / directory)["candidate_checks"]:
-                named = dict(check)
-                named["name"] = prefix if check["name"] == "tests" else f"{prefix}-{check['name']}"
-                named["working_directory"] = directory
-                checks.append(named)
+        checks.extend(_project_checks(root, directory, projects))
     return checks
 
 
@@ -358,38 +438,46 @@ _NODE_E2E_RE = re.compile(r"\b(?:playwright|cypress|nightwatch|wdio|testcafe)\b"
 _NODE_TYPECHECK_SCRIPTS = ("typecheck", "type-check", "check-types", "tsc")
 
 
-def _node_package_manager(root: Path, data: Any) -> str:
-    """The package manager a Node project is installed with.
-
-    ``packageManager`` in package.json (corepack's field) wins, then the
-    lockfile beside it, then the nearest lockfile above it (a workspace
-    member has none of its own); npm when nothing says otherwise.
-    """
+def _declared_package_manager(data: Any) -> str | None:
+    """The manager package.json's ``packageManager`` (corepack's field) names, if it is one we run."""
     declared = data.get("packageManager") if isinstance(data, dict) else None
     if isinstance(declared, str):
         name = declared.split("@", 1)[0].strip().lower()
         if name in _NODE_PACKAGE_MANAGERS:
             return name
-    for lockfile, manager in _NODE_LOCKFILES:
-        if (root / lockfile).is_file():
-            return manager
-    # A workspace member has no lockfile of its own: look above it, but only
-    # inside the repository, so a stray lockfile outside it decides nothing.
-    ancestors: list[Path] = []
-    current = root
-    for _ in range(8):
-        if (current / ".git").exists():
-            break
-        if current.parent == current:
-            return "npm"
-        current = current.parent
-        ancestors.append(current)
-    else:
-        return "npm"
-    for directory in ancestors:
+    return None
+
+
+def _read_package_json(directory: Path) -> Any:
+    try:
+        # errors="replace" guards invalid UTF-8 (UnicodeDecodeError is a
+        # ValueError, not OSError/JSONDecodeError); ValueError also covers
+        # json.JSONDecodeError (its subclass) for malformed content.
+        text = (directory / "package.json").read_text(encoding="utf-8", errors="replace")
+        return json.loads(text)
+    except (OSError, ValueError):
+        return {}
+
+
+def _node_package_manager(root: Path, data: Any) -> str:
+    """The package manager a Node project is installed with.
+
+    Its own ``packageManager`` field wins, then the lockfile beside it. A
+    workspace member has neither: each directory above it, up to the
+    repository root, is asked for a lockfile and then for a
+    ``packageManager`` field. npm when nothing says otherwise.
+    """
+    declared = _declared_package_manager(data)
+    if declared:
+        return declared
+    for directory in _repo_chain(root):
         for lockfile, manager in _NODE_LOCKFILES:
             if (directory / lockfile).is_file():
                 return manager
+        if directory != root and (directory / "package.json").is_file():
+            declared = _declared_package_manager(_read_package_json(directory))
+            if declared:
+                return declared
     return "npm"
 
 
@@ -400,15 +488,75 @@ def _node_script_command(manager: str, script: str) -> str:
     return f"{manager} run {script}"
 
 
-def _detect_node(root: Path) -> dict[str, Any]:
+# ESLint options that take a value, and flags that take none. A lint script is
+# narrowed to the changed files only when every option in it is one of these:
+# an option not listed might take a value, and its value would be dropped as
+# if it were a path.
+_ESLINT_VALUE_OPTIONS = frozenset({
+    "--ext", "-c", "--config", "--max-warnings", "-f", "--format", "--ignore-path",
+    "--ignore-pattern", "--rule", "--rulesdir", "--plugin", "--parser", "--parser-options",
+    "--env", "--global", "--resolve-plugins-relative-to", "--cache-location", "--cache-file",
+    "--cache-strategy", "--report-unused-disable-directives-severity", "--flag",
+})
+_ESLINT_FLAG_OPTIONS = frozenset({
+    "--quiet", "--cache", "--no-eslintrc", "--no-config-lookup", "--no-ignore",
+    "--report-unused-disable-directives", "--no-inline-config",
+    "--no-error-on-unmatched-pattern", "--color", "--no-color", "--no-warn-ignored",
+    "--exit-on-fatal-error", "--pass-on-no-patterns",
+})
+
+
+def _eslint_changed_command(script: Any, manager: str) -> tuple[str, list[str]] | None:
+    """A lint script as ``(command, extensions)`` that lints only the changed files.
+
+    The script's own options are kept (``--max-warnings 0`` and ``--config``
+    are the lint policy, not the target) and only its path operands give way
+    to the ``{files}`` placeholder. None when the script is not a single
+    ESLint call whose every option is known: a chained second checker or an
+    unknown option cannot be narrowed without changing what the script
+    enforces, and the whole script is then the check.
+    """
+    if not isinstance(script, str):
+        return None
     try:
-        # errors="replace" guards invalid UTF-8 (UnicodeDecodeError is a
-        # ValueError, not OSError/JSONDecodeError); ValueError also covers
-        # json.JSONDecodeError (its subclass) for malformed content.
-        text = (root / "package.json").read_text(encoding="utf-8", errors="replace")
-        data = json.loads(text)
-    except (OSError, ValueError):
-        data = {}
+        tokens = shlex.split(script)
+    except ValueError:
+        return None
+    if not tokens or tokens[0] != "eslint" or any(re.search(r"[;&|$`<>]", token) for token in tokens):
+        return None
+    options: list[str] = []
+    extensions = list(_ESLINT_EXTENSIONS)
+    index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        if not token.startswith("-"):
+            continue  # a path operand: the changed files replace it
+        name, has_value, value = token.partition("=")
+        if name in _ESLINT_VALUE_OPTIONS:
+            if not has_value:
+                if index >= len(tokens):
+                    return None
+                value = tokens[index]
+                index += 1
+                options.extend([token, value])
+            else:
+                options.append(token)
+            if name == "--ext":
+                listed = ["." + ext.strip().lstrip(".") for ext in value.split(",") if ext.strip()]
+                extensions = listed or extensions
+        elif token in _ESLINT_FLAG_OPTIONS:
+            options.append(token)
+        else:
+            return None
+    command = " ".join(
+        [f"{_NODE_EXEC[manager]} eslint", *([shlex.join(options)] if options else []), FILES_PLACEHOLDER]
+    )
+    return command, extensions
+
+
+def _detect_node(root: Path) -> dict[str, Any]:
+    data = _read_package_json(root)
     raw_scripts = data.get("scripts", {}) if isinstance(data, dict) else {}
     # `scripts` can be any JSON type in a hand-edited/corrupt package.json; a
     # non-dict would make `script_key in scripts` raise TypeError below.
@@ -420,12 +568,11 @@ def _detect_node(root: Path) -> dict[str, Any]:
         checks.append(_check("tests", _node_script_command(manager, "test"), True))
     if "lint" in scripts:
         lint = _check("lint", _node_script_command(manager, "lint"), True)
-        lint_script = scripts.get("lint")
-        if isinstance(lint_script, str) and re.search(r"\beslint\b", lint_script):
-            # The script lints the whole project, so a file the PR never
-            # touched can fail it; ESLint takes the changed files instead.
-            lint["changed_command"] = f"{_NODE_EXEC[manager]} eslint {FILES_PLACEHOLDER}"
-            lint["extensions"] = list(_ESLINT_EXTENSIONS)
+        # The script lints the whole project, so a file the PR never touched
+        # can fail it; ESLint takes the changed files instead.
+        narrowed = _eslint_changed_command(scripts.get("lint"), manager)
+        if narrowed is not None:
+            lint["changed_command"], lint["extensions"] = narrowed
         checks.append(lint)
     typecheck = next((name for name in _NODE_TYPECHECK_SCRIPTS if name in scripts), None)
     if typecheck is not None:
@@ -449,13 +596,17 @@ def _detect_node(root: Path) -> dict[str, Any]:
 
 
 def _detect_rust(root: Path) -> dict[str, Any]:
+    # A workspace root's plain `cargo test` runs only its default members:
+    # the root package alone when the root is one. --workspace runs them all,
+    # which is what leaving the members to the root relies on.
+    workspace = " --workspace" if _is_cargo_workspace(root / "Cargo.toml") else ""
     return {
         "stack": "rust",
         "confidence": "high",
         "reasons": ["Cargo.toml"],
         "candidate_checks": [
-            _check("tests", "cargo test", True),
-            _check("lint", "cargo clippy", False),
+            _check("tests", f"cargo test{workspace}", True),
+            _check("lint", f"cargo clippy{workspace}", False),
         ],
     }
 
@@ -472,9 +623,11 @@ def _detect_go(root: Path) -> dict[str, Any]:
     vet = _check("vet", "go vet ./...", False)
     vet["changed_command"] = f"go vet {PACKAGES_PLACEHOLDER}"
     checks = [tests, vet]
-    config = next((name for name in _GOLANGCI_CONFIGS if (root / name).is_file()), None)
+    # golangci-lint looks for its config in the directories above the one it
+    # runs in, so a nested module is linted with the repository's.
+    config = _find_upward(root, _GOLANGCI_CONFIGS)
     if config is not None:
-        reasons.append(config)
+        reasons.append(config.name)
         lint = _check("lint", "golangci-lint run ./...", False)
         lint["changed_command"] = f"golangci-lint run {PACKAGES_PLACEHOLDER}"
         checks.append(lint)
@@ -650,7 +803,7 @@ _CI_WORKDIR_RE = re.compile(r"^\s*working-directory:\s*(?P<dir>\S.*?)\s*$")
 _CI_DEFAULTS_RE = re.compile(r"^\s*defaults:\s*$", re.MULTILINE)
 _CI_UNRUNNABLE_RE = re.compile(r"[$|<>;&*`]|\$\{\{")
 _CI_RUNNERS = frozenset({
-    "go", "cargo", "pytest", "python", "python3", "tox", "nox", "ruff", "mypy",
+    "go", "cargo", "pytest", "python", "python3", "tox", "nox", "ruff", "mypy", "uv", "poetry",
     "npm", "yarn", "pnpm", "bun", "make", "just", "bash", "sh",
     "eslint", "golangci-lint", "actionlint", "shellcheck",
 })
@@ -702,8 +855,17 @@ def discover_ci_suggestions(
     workflows = Path(root) / ".github" / "workflows"
     if not workflows.is_dir():
         return []
-    known = {
+    # A known command is a string (the same check anywhere) or a
+    # ``(command, working_directory)`` pair: `npm test` in web/ is not the
+    # `npm test` a workflow runs in integration/.
+    known_anywhere = {
         _comparable_command(command) for command in known_commands if isinstance(command, str)
+    }
+    known_in = {
+        (_comparable_command(item[0]), _posix_directory(item[1]))
+        for item in known_commands
+        if isinstance(item, (tuple, list)) and len(item) == 2
+        and isinstance(item[0], str) and isinstance(item[1], str)
     }
     suggestions: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
@@ -723,14 +885,14 @@ def discover_ci_suggestions(
             run = _CI_RUN_RE.match(line)
             if not run:
                 continue
-            # A trailing YAML comment is not part of the command.
-            command = re.sub(r"\s+#.*$", "", run.group("command")).strip("'\"")
-            if not command:
-                continue
-            if not _ci_command_is_suggestable(command) or _comparable_command(command) in known:
+            command = _ci_scalar(run.group("command"))
+            if command is None or not _ci_command_is_suggestable(command):
                 continue
             directory = _ci_step_directory(lines, index)
             if directory is None or (command, directory) in seen:
+                continue
+            comparable = _comparable_command(command)
+            if comparable in known_anywhere or (comparable, directory) in known_in:
                 continue
             seen.add((command, directory))
             suggestions.append({
@@ -741,6 +903,36 @@ def discover_ci_suggestions(
             if len(suggestions) >= _MAX_CI_SUGGESTIONS:
                 return suggestions
     return suggestions
+
+
+def _posix_directory(directory: str) -> str:
+    parts = [part for part in directory.replace("\\", "/").split("/") if part not in ("", ".")]
+    return "/".join(parts) or "."
+
+
+def _ci_scalar(value: str) -> str | None:
+    """The command a single-line ``run:`` value holds; None when it cannot be read safely.
+
+    A plain scalar ends at a ``#`` that follows whitespace (a YAML comment).
+    A value with a quote in it is taken only when the whole value is one
+    quoted scalar with no quote inside: telling a comment from a ``#`` in an
+    argument, or unescaping, needs a YAML parser.
+    """
+    value = value.strip()
+    if not value:
+        return None
+    if value[0] in "'\"":
+        quote = value[0]
+        closing = value.find(quote, 1)
+        if closing == -1:
+            return None
+        inner, rest = value[1:closing], value[closing + 1:].strip()
+        if (rest and not rest.startswith("#")) or "'" in inner or '"' in inner or "\\" in inner:
+            return None
+        return inner.strip() or None
+    if "'" in value or '"' in value:
+        return None if "#" in value else value
+    return re.sub(r"\s+#.*$", "", value).strip() or None
 
 
 def _ci_step_directory(lines: list[str], run_index: int) -> str | None:
@@ -769,14 +961,16 @@ def _ci_step_directory(lines: list[str], run_index: int) -> str | None:
         if not match:
             continue
         directory = match.group("dir").strip("'\"")
+        # Inside the checkout only: no expression, no absolute path in either
+        # separator convention (a drive letter, a UNC share), no way up.
         if (
             not directory
-            or re.search(r"[$\s]", directory)
-            or directory.startswith("/")
-            or ".." in Path(directory).parts
+            or re.search(r"[$\s\\:]", directory)
+            or directory.startswith(("/", "~"))
+            or ".." in directory.split("/")
         ):
             return None
-        return directory.rstrip("/") or "."
+        return _posix_directory(directory)
     return "."
 
 
@@ -825,7 +1019,9 @@ def detect(repo_root: Path | str) -> dict[str, Any]:
     # Strong markers first. Use is_file() so a directory that happens to share a
     # marker name (e.g. a dir literally named pyproject.toml) is not mistaken for
     # the file and does not crash a later read_text().
-    if (root / "pyproject.toml").is_file() or (root / "setup.py").is_file():
+    # noxfile.py counts: a project that drives its tests through nox may have
+    # no pyproject.toml, and its test folder may not be named ``tests``.
+    if any((root / name).is_file() for name in ("pyproject.toml", "setup.py", "noxfile.py")):
         return _detect_python(root)
     if (root / "package.json").is_file():
         return _detect_node(root)
@@ -849,7 +1045,11 @@ def main(argv: list[str]) -> int:
     result = detect(root)
     result["presets"] = build_presets(result["candidate_checks"])
     result["ci_suggestions"] = discover_ci_suggestions(
-        root, [check["command"] for check in result["candidate_checks"]]
+        root,
+        [
+            (check["command"], check.get("working_directory") or ".")
+            for check in result["candidate_checks"]
+        ],
     )
     print(json.dumps(result, indent=2))
     return 0
