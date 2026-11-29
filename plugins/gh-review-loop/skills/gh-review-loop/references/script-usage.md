@@ -67,7 +67,9 @@ python3 "$GGRL_PLUGIN_ROOT/skills/gh-review-loop/scripts/fetch_gemini_threads.py
     --planned-verification --repo OWNER/REPO
 
 # Run the verification profile (feed its JSON into --verification-details).
-python3 "$GGRL_PLUGIN_ROOT/skills/gh-review-loop/scripts/run_profile.py" owner/repo /path/to/repo
+# --base is optional: the ref changed-code checks compare with.
+python3 "$GGRL_PLUGIN_ROOT/skills/gh-review-loop/scripts/run_profile.py" owner/repo /path/to/repo \
+    [--base origin/<baseRefName>]
 
 # Read-only fetch (no GraphQL mutations)
 python3 "$GGRL_PLUGIN_ROOT/skills/gh-review-loop/scripts/fetch_gemini_threads.py" \

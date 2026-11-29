@@ -68,7 +68,7 @@ Intersecting across sites is the token sweep's safety property: a candidate has 
 
 </details>
 
-**It won't push red.** Configure a verification profile once — a one-key menu pick on first run, auto-detected from your `pyproject.toml` / `package.json` / `Cargo.toml` / `go.mod` — and every cycle runs your own tests and linters before the commit goes up. A failed required check flips the run to `verification: failed`. Compare: CodeRabbit's autofix runs a build-verification step and [ships the changes anyway when it fails](https://docs.coderabbit.ai/finishing-touches/autofix).
+**It won't push red.** Configure a verification profile once — a one-key menu pick on first run, auto-detected from your `pyproject.toml` / `package.json` / `Cargo.toml` / `go.mod`, in every project of a monorepo — and every cycle runs your own tests and linters before the commit goes up. A failed required check flips the run to `verification: failed`. Compare: CodeRabbit's autofix runs a build-verification step and [ships the changes anyway when it fails](https://docs.coderabbit.ai/finishing-touches/autofix).
 
 **It has a brake, not a timeout.** The cycle cap is a hard count of re-review requests, default 3, and it counts *only the agent's own pings* — a human asking the bot to look again doesn't burn a cycle. That's a bound on rounds, not a "stop when the bot goes quiet for ten minutes" heuristic.
 
@@ -175,7 +175,7 @@ Checkable claims, with the honest scope of each:
 |---|---|---|
 | Thread-state filtering | `reviewThreads` GraphQL, `isResolved` / `isOutdated`, plus `ADDRESSED_BY_REPLY` for maintainer *"wontfix"* replies | `fetch_gemini_threads.py` |
 | Pattern clustering + sibling sweep | Findings cluster by signature and by the shape of the code they anchor to, so one defect described two ways still counts as one pattern. Two-site token sweeps report lines matching the shared tokens; one-site ranged sweeps report duplicate blocks as `mirror` candidates — text-identical by default in every language, comment-insensitive only for Python via stdlib `tokenize`, never across language families. Refuses generic shapes and never reads outside the changed files | `cluster_findings.py`, `sweep_siblings.py` |
-| Verification gate | Auto-detects Python / Node / Rust / Go. Required-check failure flips the run to `verification: failed`. **`Skip` is an offered menu option** — pick it and there is no gate | `detect_profile.py`, `run_profile.py` |
+| Verification gate | Auto-detects Python / Node (npm, yarn, pnpm, bun) / Rust / Go, per project in a monorepo, and can run on the PR's changed code only. Required-check failure flips the run to `verification: failed`. **`Skip` is an offered menu option** — pick it and there is no gate | `detect_profile.py`, `run_profile.py` |
 | Cycle cap | Hard count, agent-scoped: only the agent's own pings consume it. Enforced at the write — `request_rereview.py` counts prior pings and refuses past the cap, rather than trusting the agent to stop | `request_rereview.py` |
 | Severity ordering | Parses Codex `![P0]`–`![P3]` badges, `![critical]`–`![low]` image alt text, reviewer-leading plain-text `[P0]`–`[P3]` prefixes, and Copilot's per-review overview (`High severity` … alt text). Unrecognized markers yield `unknown`, kept by default | `thread_severity()`, `cluster_findings._severity()` |
 | Head checks (CI) | Reads the head's `statusCheckRollup`: failing and still-running checks, `[required]` from branch protection, and a `gh run view … --log-failed` command per Actions check. **Reported, never fixed.** A red check with nothing else left ends the run as `ci_failed` | `ci_status()`, `format_ci_block()` |
@@ -190,9 +190,16 @@ If you're comparing alternatives, the closest is [pbakaus/agent-reviews](https:/
 
 ## Verification profiles
 
-On the first cycle with actionable findings, the agent scans for build signals (`pyproject.toml`, `package.json`, `Cargo.toml`, `go.mod`) and offers a short preset menu: **All detected · Tests only · Skip · Customize**. Your pick persists under `profiles["owner/repo"]` in `~/.config/gh-review-loop/preferences.json`; later runs are prompt-free.
+On the first cycle with actionable findings, the agent scans for build signals (`pyproject.toml`, `package.json`, `Cargo.toml`, `go.mod`) and offers a short preset menu: **All detected · Changed code only** (or **Tests only**) **· Skip · Customize**. Your pick persists under `profiles["owner/repo"]` in `~/.config/gh-review-loop/preferences.json`; later runs are prompt-free.
 
 Every saved check is a required gate — a failure flips the verify step to `--verification failed`. **`Skip` is remembered** and leaves the loop on ad-hoc verification with no gate; saying *"set up a verification profile for this repo"* re-runs detection and overrides it.
+
+What detection covers:
+
+- **Every project in the repository.** A nested Go module, a web app beside a Go service, a Python tool in a subfolder: each tracked `go.mod`, `package.json`, `pyproject.toml` or `Cargo.toml` gets its own checks in its own directory. Fixture trees (`testdata`, `fixtures`, `vendor`, `node_modules`, …) are not projects.
+- **Your package manager.** Node scripts run with `yarn`, `pnpm` or `bun` when the lockfile says so. With no `typecheck` script, a `build` that runs `tsc` is used as the type gate.
+- **Changed code only.** For a repository whose full suite is too slow to run between a fix and a push, this preset runs `go test` and `go vet` on the packages the PR changed, ESLint on the files it changed, and a project's suite only when the PR touched that project. It is narrower by design: a change that breaks a package it did not touch is left to CI. When no saved check applies to what changed (a SQL-only PR in a Go repository), the run is recorded as `skipped`, not `passed`.
+- **What your CI runs.** Commands your pull-request workflows run that look like local checks (`scripts/ci/self-test.sh`, `go test ./cmd/guard/`) are listed beside the menu as suggestions. They are saved only if you pick them through **Customize**.
 
 ```json
 {
@@ -209,6 +216,12 @@ Every saved check is a required gate — a failure flips the verify step to `--v
     }
   }
 }
+```
+
+A check can also carry its own `working_directory` and `timeout_seconds`, and `"scope": "changed"` with a `{packages}` or `{files}` placeholder in its command:
+
+```json
+{"name": "tests", "command": "go test {packages}", "required": true, "scope": "changed", "timeout_seconds": 600}
 ```
 
 ## Run metrics and local stats

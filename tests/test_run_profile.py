@@ -1,6 +1,12 @@
 from __future__ import annotations
 
-from run_profile import run_profile
+import json
+import subprocess
+
+import pytest
+
+import run_profile as run_profile_module
+from run_profile import main, resolve_changed_files, run_profile
 
 
 def _profile(checks, working_directory=".", timeout_seconds=300):
@@ -329,3 +335,394 @@ def test_to_details_checks_include_reason_code(tmp_path):
     import json
     serialized = json.loads(json.dumps(result.to_details()))
     assert serialized["checks"][0]["reason_code"] == "ok"
+
+
+# --- per-check timeout -------------------------------------------------------
+
+_SLEEP = 'python3 -c "import time; time.sleep(5)"'
+_OK = 'python3 -c "import sys; sys.exit(0)"'
+_FAIL = 'python3 -c "import sys; sys.exit(1)"'
+
+
+def test_check_timeout_overrides_the_profile_timeout(tmp_path):
+    prof = _profile([
+        {"name": "slow", "command": _SLEEP, "required": True, "timeout_seconds": 1},
+    ], timeout_seconds=300)
+    result = run_profile(prof, tmp_path)
+    assert result.checks[0].status == "timeout"
+    assert result.checks[0].duration_s < 4
+
+
+def test_invalid_check_timeout_falls_back_to_the_profile(tmp_path):
+    for bad in (0, -5, "soon", None, True):
+        prof = _profile([
+            {"name": "ok", "command": _OK, "required": True, "timeout_seconds": bad},
+        ])
+        assert run_profile(prof, tmp_path).verification == "passed"
+
+
+# --- changed-code scope ------------------------------------------------------
+
+# Writes its arguments, one per line, to args.txt in its working directory and
+# appends a line to runs.txt, so a test can read what a check was run with.
+_RECORD = (
+    "python3 -c \"import sys, pathlib; "
+    "pathlib.Path('args.txt').write_text('\\n'.join(sys.argv[1:])); "
+    "f = open('runs.txt', 'a'); f.write('run\\n')\""
+)
+
+
+def _args(directory):
+    return (directory / "args.txt").read_text().splitlines()
+
+
+def _touch(root, *paths):
+    for rel in paths:
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x")
+
+
+@pytest.fixture
+def no_go_list(monkeypatch):
+    """`go list` cannot say which folders build: every folder is kept."""
+    monkeypatch.setattr(run_profile_module, "_go_buildable_dirs", lambda *a, **k: None)
+
+
+def test_packages_placeholder_becomes_the_changed_go_packages(tmp_path, no_go_list):
+    _touch(tmp_path, "a/x.go", "a/y.go", "b/c/z.go", "main.go", "docs/readme.md")
+    prof = _profile([
+        {"name": "tests", "command": f"{_RECORD} {{packages}}", "required": True,
+         "scope": "changed"},
+    ])
+    result = run_profile(
+        prof, tmp_path, ["a/x.go", "a/y.go", "b/c/z.go", "main.go", "docs/readme.md"]
+    )
+    assert result.verification == "passed"
+    assert _args(tmp_path) == ["./a", "./b/c", "."]
+
+
+def test_packages_skip_folders_the_go_tool_ignores(tmp_path, no_go_list):
+    _touch(tmp_path, "a/x.go", "a/testdata/t.go", "vendor/v/v.go", "_tools/t.go", ".hidden/h.go")
+    prof = _profile([
+        {"name": "tests", "command": f"{_RECORD} {{packages}}", "required": True,
+         "scope": "changed"},
+    ])
+    run_profile(prof, tmp_path, [
+        "a/x.go", "a/testdata/t.go", "vendor/v/v.go", "_tools/t.go", ".hidden/h.go",
+    ])
+    assert _args(tmp_path) == ["./a"]
+
+
+def test_packages_drop_a_folder_whose_go_files_were_all_deleted(tmp_path, no_go_list):
+    _touch(tmp_path, "a/x.go")
+    prof = _profile([
+        {"name": "tests", "command": f"{_RECORD} {{packages}}", "required": True,
+         "scope": "changed"},
+    ])
+    run_profile(prof, tmp_path, ["a/x.go", "gone/deleted.go"])
+    assert _args(tmp_path) == ["./a"]
+
+
+def test_packages_drop_folders_the_default_build_has_no_go_files_in(tmp_path, monkeypatch):
+    # A folder built only under another tag or target: `go test` would fail on
+    # it with "build constraints exclude all Go files".
+    _touch(tmp_path, "a/x.go", "wasm/guest/g.go")
+    monkeypatch.setattr(
+        run_profile_module, "_go_buildable_dirs",
+        lambda cwd, directories, timeout: {(cwd / "a").resolve()},
+    )
+    prof = _profile([
+        {"name": "tests", "command": f"{_RECORD} {{packages}}", "required": True,
+         "scope": "changed"},
+    ])
+    run_profile(prof, tmp_path, ["a/x.go", "wasm/guest/g.go"])
+    assert _args(tmp_path) == ["./a"]
+
+
+def test_no_changed_package_skips_the_check_instead_of_passing_it(tmp_path, no_go_list):
+    prof = _profile([
+        {"name": "tests", "command": f"{_RECORD} {{packages}}", "required": True,
+         "scope": "changed"},
+    ])
+    result = run_profile(prof, tmp_path, ["migrations/1_x/up.sql"])
+    assert result.checks[0].status == "skipped"
+    assert result.checks[0].reason_code == "no_changed_files"
+    assert not (tmp_path / "args.txt").exists()
+    # Nothing ran, so nothing was verified.
+    assert result.verification == "skipped"
+    assert result.failed_required == []
+    assert "ad hoc" in result.reason
+    assert result.to_details()["reason"] == result.reason
+
+
+def test_files_placeholder_becomes_the_changed_files_with_the_extensions(tmp_path):
+    _touch(tmp_path, "src/a.ts", "src/b.tsx", "src/c.css", "README.md")
+    prof = _profile([
+        {"name": "lint", "command": f"{_RECORD} --flag {{files}}", "required": True,
+         "scope": "changed", "extensions": [".ts", ".tsx"]},
+    ])
+    result = run_profile(prof, tmp_path, ["src/a.ts", "src/b.tsx", "src/c.css", "README.md"])
+    assert result.verification == "passed"
+    assert _args(tmp_path) == ["--flag", "src/a.ts", "src/b.tsx"]
+
+
+def test_files_placeholder_leaves_out_deleted_files(tmp_path):
+    _touch(tmp_path, "src/a.ts")
+    prof = _profile([
+        {"name": "lint", "command": f"{_RECORD} {{files}}", "required": True, "scope": "changed"},
+    ])
+    run_profile(prof, tmp_path, ["src/a.ts", "src/deleted.ts"])
+    assert _args(tmp_path) == ["src/a.ts"]
+
+
+def test_a_file_named_like_an_option_is_passed_as_a_path(tmp_path):
+    _touch(tmp_path, "--fix", "a.ts")
+    prof = _profile([
+        {"name": "lint", "command": f"{_RECORD} {{files}}", "required": True, "scope": "changed"},
+    ])
+    run_profile(prof, tmp_path, ["--fix", "a.ts"])
+    assert _args(tmp_path) == ["./--fix", "a.ts"]
+
+
+def test_only_deleted_files_skip_a_files_check(tmp_path):
+    prof = _profile([
+        {"name": "lint", "command": f"{_RECORD} {{files}}", "required": True, "scope": "changed"},
+    ])
+    result = run_profile(prof, tmp_path, ["src/deleted.ts"])
+    assert result.checks[0].status == "skipped"
+
+
+def test_many_changed_files_run_in_batches(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_profile_module, "_FILES_PER_RUN", 2)
+    names = [f"f{i}.py" for i in range(5)]
+    _touch(tmp_path, *names)
+    prof = _profile([
+        {"name": "lint", "command": f"{_RECORD} {{files}}", "required": True, "scope": "changed"},
+    ])
+    result = run_profile(prof, tmp_path, names)
+    assert result.verification == "passed"
+    assert (tmp_path / "runs.txt").read_text().count("run") == 3
+    assert _args(tmp_path) == ["f4.py"]  # the last batch
+
+
+def test_a_failing_batch_fails_the_check(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_profile_module, "_FILES_PER_RUN", 1)
+    _touch(tmp_path, "a.py", "b.py")
+    prof = _profile([
+        {"name": "lint", "command": f"{_FAIL} {{files}}", "required": True, "scope": "changed"},
+    ])
+    result = run_profile(prof, tmp_path, ["a.py", "b.py"])
+    assert result.verification == "failed"
+    assert result.failed_required == ["lint"]
+
+
+def test_check_without_a_placeholder_runs_whole_when_its_project_changed(tmp_path):
+    _touch(tmp_path, "gui/src/App.tsx", "api/main.py")
+    prof = _profile([
+        {"name": "gui", "command": _RECORD, "required": True, "working_directory": "gui",
+         "scope": "changed"},
+        {"name": "api", "command": _RECORD, "required": True, "working_directory": "api",
+         "scope": "changed"},
+    ])
+    result = run_profile(prof, tmp_path, ["gui/src/App.tsx"])
+    assert [c.status for c in result.checks] == ["passed", "skipped"]
+    assert result.verification == "passed"  # one check ran and passed
+    assert (tmp_path / "gui" / "args.txt").exists()
+    assert not (tmp_path / "api" / "args.txt").exists()
+
+
+def test_a_nested_projects_file_does_not_start_the_root_check(tmp_path, no_go_list):
+    # The root's `go test ./...` never visits a nested module, so a change in
+    # one is that module's to verify.
+    _touch(tmp_path, "pkg/a.go", "tools/gen/main.go", "tools/gen/internal/x.go")
+    prof = _profile([
+        {"name": "root", "command": f"{_RECORD} {{packages}}", "required": True,
+         "scope": "changed"},
+        {"name": "gen", "command": f"{_RECORD} {{packages}}", "required": True,
+         "working_directory": "tools/gen", "scope": "changed"},
+    ])
+    result = run_profile(prof, tmp_path, ["tools/gen/main.go", "tools/gen/internal/x.go"])
+    assert [c.status for c in result.checks] == ["skipped", "passed"]
+    assert _args(tmp_path / "tools" / "gen") == [".", "./internal"]
+
+
+def test_files_outside_every_check_directory_belong_to_no_check(tmp_path):
+    _touch(tmp_path, "README.md", "gui/a.ts")
+    prof = _profile([
+        {"name": "gui", "command": _RECORD, "required": True, "working_directory": "gui",
+         "scope": "changed"},
+    ])
+    result = run_profile(prof, tmp_path, ["README.md"])
+    assert result.checks[0].status == "skipped"
+
+
+def test_profile_level_scope_applies_to_every_check(tmp_path):
+    prof = _profile([{"name": "tests", "command": _RECORD, "required": True}])
+    prof["scope"] = "changed"
+    assert run_profile(prof, tmp_path, []).verification == "skipped"
+    assert run_profile(prof, tmp_path, ["a.py"]).verification == "passed"
+
+
+def test_unscoped_check_runs_whatever_changed(tmp_path):
+    prof = _profile([
+        {"name": "scoped", "command": _RECORD, "required": True, "scope": "changed"},
+        {"name": "always", "command": _OK, "required": True},
+    ])
+    result = run_profile(prof, tmp_path, [])
+    assert [c.status for c in result.checks] == ["skipped", "passed"]
+    assert result.verification == "passed"
+
+
+def test_unknown_changes_run_the_changed_checks_on_everything(tmp_path):
+    # No base to compare with: running everything is the safe reading, and
+    # the result says so.
+    prof = _profile([
+        {"name": "tests", "command": f"{_RECORD} {{packages}}", "required": True,
+         "scope": "changed"},
+    ])
+    result = run_profile(prof, tmp_path, None)
+    assert result.verification == "passed"
+    assert _args(tmp_path) == ["./..."]
+    assert "changed files unknown" in result.reason
+
+    lint = _profile([
+        {"name": "lint", "command": f"{_RECORD} {{files}}", "required": True, "scope": "changed"},
+    ])
+    run_profile(lint, tmp_path, None)
+    assert _args(tmp_path) == ["."]
+
+
+def test_a_failed_check_is_still_a_failure_beside_skipped_ones(tmp_path):
+    _touch(tmp_path, "a.py")
+    prof = _profile([
+        {"name": "bad", "command": _FAIL, "required": True, "scope": "changed"},
+        {"name": "other", "command": _OK, "required": True, "working_directory": "other",
+         "scope": "changed"},
+    ])
+    result = run_profile(prof, tmp_path, ["a.py"])
+    assert result.verification == "failed"
+    assert result.failed_required == ["bad"]
+
+
+# --- which files changed -----------------------------------------------------
+
+def _git(root, *args):
+    subprocess.run(
+        ["git", "-c", "user.email=t@example.com", "-c", "user.name=t", *args],
+        cwd=root, check=True, capture_output=True,
+    )
+
+
+def _pr_repo(tmp_path):
+    """A repo on a branch with one commit past ``base``, plus uncommitted work."""
+    _git(tmp_path, "init", "-q", "-b", "main")
+    _touch(tmp_path, "kept.py", "edited.py")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-q", "-m", "base")
+    _git(tmp_path, "branch", "base")
+    _git(tmp_path, "checkout", "-q", "-b", "feature")
+    _touch(tmp_path, "committed.py")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-q", "-m", "work")
+    (tmp_path / "edited.py").write_text("changed")  # the fix, not committed yet
+    _touch(tmp_path, "new/untracked.py")
+    return tmp_path
+
+
+def test_changed_files_cover_the_branch_and_the_uncommitted_fix(tmp_path):
+    repo = _pr_repo(tmp_path)
+    assert sorted(resolve_changed_files(repo, "base")) == [
+        "committed.py", "edited.py", "new/untracked.py",
+    ]
+
+
+def test_changed_files_ignore_what_the_base_gained_since(tmp_path):
+    repo = _pr_repo(tmp_path)
+    _git(repo, "stash", "-q", "--include-untracked")
+    _git(repo, "checkout", "-q", "base")
+    _touch(repo, "on_base_only.py")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base moved")
+    _git(repo, "checkout", "-q", "feature")
+    assert resolve_changed_files(repo, "base") == ["committed.py"]
+
+
+def test_changed_files_unknown_without_a_resolvable_base(tmp_path):
+    repo = _pr_repo(tmp_path)
+    assert resolve_changed_files(repo, "no-such-ref") is None
+    assert resolve_changed_files(tmp_path / "not-a-repo", "base") is None
+
+
+def test_changed_files_do_not_ask_gh_when_a_base_is_given(tmp_path, monkeypatch):
+    repo = _pr_repo(tmp_path)
+
+    def boom(*a, **k):
+        raise AssertionError("gh must not be asked when --base is given")
+
+    monkeypatch.setattr(run_profile_module, "_pr_base_ref", boom)
+    assert "committed.py" in resolve_changed_files(repo, "base")
+
+
+def test_changed_files_fall_back_from_the_pr_base_to_the_default_branch(tmp_path, monkeypatch):
+    repo = _pr_repo(tmp_path)
+    # gh names a base that was never fetched; origin/HEAD still resolves.
+    monkeypatch.setattr(run_profile_module, "_pr_base_ref", lambda root: "origin/release")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "base")
+    _git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    assert "committed.py" in resolve_changed_files(repo)
+
+
+# --- CLI ----------------------------------------------------------------------
+
+def test_cli_runs_changed_checks_against_the_given_base(tmp_path, monkeypatch, capsys):
+    import judge
+
+    monkeypatch.setenv("GGRL_STATE_DIR", str(tmp_path / "state"))
+    (tmp_path / "repo").mkdir()
+    repo = _pr_repo(tmp_path / "repo")
+    judge.save_profile("o/r", source="confirmed", checks=[
+        {"name": "lint", "command": f"{_RECORD} {{files}}", "required": True,
+         "scope": "changed", "extensions": [".py"]},
+    ])
+    rc = main(["run_profile.py", "o/r", str(repo), "--base", "base"])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0 and out["verification"] == "passed"
+    assert sorted(_args(repo)) == ["committed.py", "edited.py", "new/untracked.py"]
+
+
+def test_cli_exits_zero_when_no_check_applies(tmp_path, monkeypatch, capsys):
+    import judge
+
+    monkeypatch.setenv("GGRL_STATE_DIR", str(tmp_path / "state"))
+    (tmp_path / "repo").mkdir()
+    repo = _pr_repo(tmp_path / "repo")
+    judge.save_profile("o/r", source="confirmed", checks=[
+        {"name": "go", "command": f"{_RECORD} {{files}}", "required": True,
+         "scope": "changed", "extensions": [".go"]},
+    ])
+    rc = main(["run_profile.py", "o/r", str(repo), "--base", "base"])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert out["verification"] == "skipped"
+    assert "no saved check applies" in out["reason"]
+
+
+def test_cli_does_not_look_for_changes_when_no_check_is_scoped(tmp_path, monkeypatch, capsys):
+    import judge
+
+    monkeypatch.setenv("GGRL_STATE_DIR", str(tmp_path / "state"))
+
+    def boom(*a, **k):
+        raise AssertionError("an unscoped profile needs no changed files")
+
+    monkeypatch.setattr(run_profile_module, "resolve_changed_files", boom)
+    judge.save_profile("o/r", source="confirmed",
+                       checks=[{"name": "ok", "command": _OK, "required": True}])
+    assert main(["run_profile.py", "o/r", str(tmp_path)]) == 0
+    assert json.loads(capsys.readouterr().out)["verification"] == "passed"
+
+
+def test_cli_base_flag_needs_a_value(tmp_path, capsys):
+    assert main(["run_profile.py", "o/r", str(tmp_path), "--base"]) == 2
+    assert "usage" in capsys.readouterr().err

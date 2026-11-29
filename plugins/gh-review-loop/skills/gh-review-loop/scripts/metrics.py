@@ -342,6 +342,9 @@ def _profile_checks(profile: Any) -> list[dict[str, Any]]:
                 "command": command.strip(),
                 "cwd": cwd.strip(),
                 "required": bool(check.get("required", True)),
+                # A check scoped to the PR's changes (run_profile.py) runs on
+                # the changed packages or files, or not at all.
+                "changed_only": check.get("scope", profile.get("scope")) == "changed",
             }
         )
     return normalized
@@ -367,6 +370,8 @@ def format_profile_intro_block(profile: Any, repo: str) -> str:
     ]
     for index, check in enumerate(checks, 1):
         scope = "required" if check["required"] else "optional"
+        if check["changed_only"]:
+            scope += ", changed code only"
         lines.append(
             f"{index}. {check['name']} — {check['command']} "
             f"(cwd: {check['cwd']}, {scope})"
@@ -389,7 +394,10 @@ def format_planned_verification_block(profile: Any) -> str:
         f"Running {len(checks)} required repo-aware {plural}:",
     ]
     for index, check in enumerate(checks, 1):
-        lines.append(f"{index}. {check['name']} — {check['command']} (cwd: {check['cwd']})")
+        where = f"cwd: {check['cwd']}"
+        if check["changed_only"]:
+            where += ", changed code only"
+        lines.append(f"{index}. {check['name']} — {check['command']} ({where})")
     return "\n".join(lines)
 
 

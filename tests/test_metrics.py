@@ -324,6 +324,27 @@ class TestProfileIntroBlock:
             "1. root — uv run pytest (cwd: ., required)",
         ]
 
+    def test_changed_code_check_says_so(self):
+        out = metrics.format_profile_intro_block(
+            self._profile([
+                {"name": "tests", "command": "go test {packages}", "required": True,
+                 "scope": "changed"},
+                {"name": "gui", "command": "yarn test", "required": True,
+                 "working_directory": "gui"},
+            ]),
+            "o/r",
+        ).splitlines()
+        assert out[3:] == [
+            "1. tests — go test {packages} (cwd: ., required, changed code only)",
+            "2. gui — yarn test (cwd: gui, required)",
+        ]
+
+    def test_profile_level_scope_covers_every_check(self):
+        profile = self._profile([{"name": "tests", "command": "pytest", "required": True}])
+        profile["scope"] = "changed"
+        out = metrics.format_profile_intro_block(profile, "o/r").splitlines()
+        assert out[3] == "1. tests — pytest (cwd: ., required, changed code only)"
+
     def test_no_profile(self):
         assert metrics.format_profile_intro_block(None, "o/r") == (
             "[loop] Verification profile: none saved, using ad hoc verification."
@@ -372,6 +393,21 @@ class TestPlannedVerificationBlock:
             "1. root — uv run pytest (cwd: .)",
             "2. lint — ruff check . (cwd: .)",
             "3. typecheck — mypy . (cwd: .)",
+        ]
+
+    def test_changed_code_check_says_so(self):
+        out = metrics.format_planned_verification_block({
+            "source": "confirmed",
+            "working_directory": ".",
+            "checks": [
+                {"name": "tests", "command": "go test {packages}", "required": True,
+                 "scope": "changed"},
+                {"name": "lint", "command": "ruff check .", "required": True},
+            ],
+        }).splitlines()
+        assert out[2:] == [
+            "1. tests — go test {packages} (cwd: ., changed code only)",
+            "2. lint — ruff check . (cwd: .)",
         ]
 
     def test_no_checks(self):
