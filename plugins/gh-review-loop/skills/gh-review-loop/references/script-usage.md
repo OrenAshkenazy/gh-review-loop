@@ -50,14 +50,12 @@ python3 "$GGRL_PLUGIN_ROOT/skills/gh-review-loop/scripts/request_rereview.py" \
 # mention; it posts a GitHub reviewer request, not a comment. Add
 # --expect-head "$(git rev-parse HEAD)" to refuse if the PR head moved.
 
-# Render deterministic human-readable formatter blocks for relay.
-# NOTE: the default fetch already appends both blocks to its output (and JSON
-# fetches carry them as humanBlocks.profileIntro/.plannedVerification), so on a
-# repo that already has a profile these standalone forms are out-of-band only.
-# They ARE part of the first-run cycle: with no profile saved, the fetch emits
-# a regenerate notice instead of the blocks (humanBlocks.profileBlocksProvisional
-# is true, plannedVerification is empty), because the profile decision lands
-# after that fetch. Save the profile, then run these two to get the real blocks.
+# Render the profile-intro / planned-verification blocks for relay. The default
+# fetch already appends both (JSON: humanBlocks.profileIntro/.plannedVerification),
+# so with a saved profile these are out-of-band only. First run for a repo: the
+# fetch emits a regenerate notice instead (humanBlocks.profileBlocksProvisional
+# true, plannedVerification empty) because the profile decision lands after
+# it. Save the profile, then run these two to get the real blocks.
 python3 "$GGRL_PLUGIN_ROOT/skills/gh-review-loop/scripts/fetch_gemini_threads.py" \
     --profile-intro --repo OWNER/REPO
 python3 "$GGRL_PLUGIN_ROOT/skills/gh-review-loop/scripts/fetch_gemini_threads.py" \
@@ -115,4 +113,8 @@ The script emits `warning: ... hit page limit ...` to stderr if any GraphQL page
 #   --wait --after its created_at (review-request vendors, e.g. Copilot: the
 #   refusal is the head's review and answers every wait until re-requested).
 # - timed_out -> record --gemini-unconfirmed; do not guess clean. Say the wait
-#   timed out — never invent feedback.
+#   timed out — never invent feedback. A `[loop] wait:` block (JSON:
+#   wait.unread) lists reviewer posts the loop could not read as a review.
+#   Open each first: one that is its verdict on this head is the answer
+#   (--gemini-confirmed, URL in --outcome-reason; say the format went
+#   unread). Otherwise record unconfirmed.

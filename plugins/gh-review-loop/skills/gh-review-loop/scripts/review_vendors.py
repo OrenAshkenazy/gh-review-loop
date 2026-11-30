@@ -8,6 +8,7 @@ accepts, and whether it reviews a new PR on its own.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 
@@ -317,6 +318,50 @@ REVIEWER_REFUSAL_RES = (
         re.compile(r"review\w*\b.{0,40}\bno longer (available|supported)\b", re.IGNORECASE | re.DOTALL),
     ),
 )
+
+
+# Codex keeps one sticky "Codex Review Summary" comment per PR and rewrites
+# it on every review. Its first line is machine-readable (live, 2026-11-30):
+# <!-- codex-review-state:v1 {"code_review":{"commit_sha":"…","status":
+# "completed","has_any_findings":false,"has_unresolved_findings":false},…} -->
+# A review opened by the PR itself that finds nothing leaves only this
+# comment and a thumbs-up: no review, no receipt.
+CODEX_REVIEW_STATE_RE = re.compile(
+    r"<!--\s*codex-review-state:v\d+\s+(\{.*?\})\s*-->", re.DOTALL
+)
+
+
+def codex_review_state(body: str | None) -> dict | None:
+    """Codex's own state for its code review, read from its sticky summary.
+
+    ``{"status", "commit", "has_findings", "has_unresolved_findings"}``:
+    ``status`` as Codex writes it (``running``, ``completed``), ``commit``
+    the reviewed SHA or "", the two flags True/False or None while unknown.
+    None when ``body`` carries no readable state.
+    """
+    if not isinstance(body, str):
+        return None
+    match = CODEX_REVIEW_STATE_RE.search(body)
+    if match is None:
+        return None
+    try:
+        data = json.loads(match.group(1))
+    except ValueError:
+        return None
+    review = data.get("code_review") if isinstance(data, dict) else None
+    if not isinstance(review, dict) or not isinstance(review.get("status"), str):
+        return None
+
+    def flag(value: object) -> bool | None:
+        return value if isinstance(value, bool) else None
+
+    commit = review.get("commit_sha")
+    return {
+        "status": review["status"].strip().lower(),
+        "commit": commit if isinstance(commit, str) else "",
+        "has_findings": flag(review.get("has_any_findings")),
+        "has_unresolved_findings": flag(review.get("has_unresolved_findings")),
+    }
 
 
 def comment_posted_at(comment: dict) -> str:
