@@ -28,7 +28,7 @@ A bare `--record-run` silently defaults every field (`fixed_count` 0, no outcome
 
 ## Run metrics (`runs.jsonl`)
 
-`--record-run` appends one JSON record per completed loop to `~/.config/gh-review-loop/runs.jsonl` (append-only; never transmitted). Each record holds **counts only**: findings fetched/fixed/needs-human/addressed-by-reply, re-review requests used, verification result, outcome, duration, finding areas/paths, repo + PR number, `fix_induced` (findings on lines the loop changed), a `ci` summary (state, counts, failing check names), and a judge-derived breakdown only when judge mode was on. **No identity is recorded** — no git author, no login — so the data cannot become a productivity score.
+`--record-run` appends one JSON record per completed loop to `~/.config/gh-review-loop/runs.jsonl` (append-only; never transmitted). Each record holds **counts only**: findings fetched/fixed/needs-human/addressed-by-reply, re-review requests used, verification result, outcome, duration, finding areas/paths, repo + PR number, `fix_induced` (findings on lines the loop changed), `passes` (per reviewer pass: open, new, fix-induced and late findings, requests used), a `ci` summary (state, counts, failing check names), and a judge-derived breakdown only when judge mode was on. **No identity is recorded** — no git author, no login — so the data cannot become a productivity score.
 
 The run's start timestamp and per-finding accumulation reuse the same per-PR key in `state.json`; no extra state file.
 
@@ -53,6 +53,6 @@ Aggregated stats for the current repo from `runs.jsonl`; never touches GitHub.
 python3 "$GGRL_PLUGIN_ROOT/skills/gh-review-loop/scripts/fetch_gemini_threads.py" --stats
 ```
 
-Options: `--stats-window N` (default 10 most-recent runs), `--stats-all-repos`, `--format json`.
+Options: `--stats-window N` (default 10 most-recent runs), `--stats-all-repos`, `--format json`. Besides times and counts it reports how the cap was spent: clean runs that used the whole cap, average reviewer passes to clean, and new findings on re-review split into late (lines the loop did not change) and fix-induced.
 
 Run metrics and `--stats` are local-only — stored under `~/.config/gh-review-loop/`, never posted to GitHub, no identity.

@@ -28,7 +28,7 @@ This file holds the every-cycle happy path. Read the referenced file **at the po
 | `references/receipts-and-metrics.md` | `--post-receipt`/`--sticky-receipt`, `--semantic-risk`, `--stats`, the `--record-run` flag catalog |
 | `references/terminal-report.md` | Terminal `[loop] Summary` has `remaining_actionable > 0` |
 | `references/ci-checks.md` | The fetch prints a `[loop] CI:` block (failing or pending head checks) |
-| `references/churn.md` | The fetch prints `[loop] Fix-induced:` or `[loop] churn:` |
+| `references/churn.md` | The fetch prints `[loop] Fix-induced:`, `[loop] churn:` or `[loop] Late findings:` |
 | `references/resume-and-recovery.md` | Re-invocation at the cap; new pushes after the loop stopped; resumed/compacted session |
 | `references/variations.md` | Phrasing isn't the plain default loop (severity filters, audit-only, cap changes, judge modes, stats) |
 | `references/script-usage.md` | Any invocation not shown inline (wait catalog + outcome handling, discovery, read-only, dry-run, JSON, history) |

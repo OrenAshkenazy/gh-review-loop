@@ -527,6 +527,36 @@ def format_wait_heartbeat(
     return ""
 
 
+def format_wait_unread(posts: Any, *, author: str) -> str:
+    """Block naming what the reviewer posted that a timed-out wait did not read.
+
+    ``posts`` is ``unread_reviewer_posts`` output: newest first, each with a
+    kind, a time, a URL and an excerpt. Returns '' for none, so a quiet
+    timeout prints exactly what it printed before.
+    """
+    if not isinstance(posts, list):
+        return ""
+    rows = []
+    for post in posts:
+        if not isinstance(post, dict):
+            continue
+        kind = "review" if post.get("kind") == "review" else "comment"
+        if kind == "review" and post.get("commit"):
+            kind += f" of {post['commit']} (not the head)"
+        text = str(post.get("excerpt") or "").replace("\n", " ").strip()
+        row = f"- {kind}, {post.get('at') or 'time unknown'}: {post.get('url') or 'no URL'}"
+        rows.append(row + (f' — "{text}"' if text else ""))
+    if not rows:
+        return ""
+    plural = "post" if len(rows) == 1 else "posts"
+    return "\n".join([
+        f"[loop] wait: {author} did post after the request — {len(rows)} {plural} "
+        "the loop did not read as a review:",
+        *rows,
+        "Read them before recording the reviewer as unconfirmed: one may be its answer.",
+    ])
+
+
 def format_next_options(outcome: str, cap_reached: bool, needs_human: int) -> str:
     """Deterministic next-step menu for non-clean terminal outcomes."""
     if outcome == "clean":
@@ -685,6 +715,104 @@ def format_churn_line(
     return "[loop] " + base
 
 
+def format_late_findings_line(
+    *, late: Any, new_findings: Any, session_cycle: Any
+) -> str:
+    """Advisory line on new findings that land on lines the loop did not change.
+
+    The counterpart of fix-induced. On cycle 2 or later a new finding on an
+    untouched line means the reviewer read more of the original diff this
+    pass than last: it is reviewing the PR, not the loop's fixes, and each
+    such pass spends a re-review request on a PR that is not churning
+    (issue #124). Information, never a stop. Returns '' when nothing is late
+    or the heads could not be compared (``late`` None).
+    """
+    if late is None:
+        return ""
+    late_n = _count(late)
+    if not late_n or _count(session_cycle) < 2:
+        return ""
+    return (
+        f"[loop] Late findings: {late_n} of {_count(new_findings)} new finding(s) are on "
+        "lines this loop did not change. The reviewer is still reading the original "
+        "diff, not the fixes: fix them as usual; this is not churn."
+    )
+
+
+def normalize_passes(passes: Any) -> list[dict[str, Any]]:
+    """The run's per-pass entries as counts only, in cycle order.
+
+    Read from state.json and from runs.jsonl, both hand-editable: anything
+    that is not a dict with a positive cycle is dropped, every count is
+    coerced, and ``late`` keeps None (the heads could not be compared).
+    """
+    if not isinstance(passes, list):
+        return []
+    out = []
+    for entry in passes:
+        if not isinstance(entry, dict) or _count(entry.get("cycle")) < 1:
+            continue
+        late = entry.get("late")
+        out.append({
+            "cycle": _count(entry.get("cycle")),
+            "findings": _count(entry.get("findings")),
+            "new": _count(entry.get("new")),
+            "fix_induced": _count(entry.get("fix_induced")),
+            "late": None if late is None else _count(late),
+            "requests": _count(entry.get("requests")),
+        })
+    return sorted(out, key=lambda entry: entry["cycle"])
+
+
+def format_passes_line(passes: Any) -> str:
+    """One receipt line on what each reviewer pass found, or '' for one pass.
+
+    ``New findings per reviewer pass: 4, 3, 0`` reads left to right as the
+    run went: the opening review, then each re-review. The late and
+    fix-induced totals say which kind the later passes were.
+    """
+    entries = normalize_passes(passes)
+    if len(entries) < 2:
+        return ""
+    line = "New findings per reviewer pass: " + ", ".join(str(e["new"]) for e in entries)
+    later = entries[1:]
+    notes = []
+    late = sum(e["late"] for e in later if e["late"] is not None)
+    if late:
+        notes.append(f"{late} late, on lines this loop did not change")
+    induced = sum(e["fix_induced"] for e in later)
+    if induced:
+        notes.append(f"{induced} fix-induced")
+    if notes:
+        line += f" ({'; '.join(notes)})"
+    return line
+
+
+def format_cap_note(record: dict[str, Any]) -> str:
+    """Why the cap was spent, when the passes can say, else ''.
+
+    Only for a run that stopped at the cap. If the last pass's new findings
+    were all on lines the loop did not change, the reviewer was still working
+    through the original diff: a higher cap buys more of that review, not a
+    loop chasing its own fixes. The member decides; this is the evidence.
+    """
+    if _count(record.get("cycles_used")) < _count(record.get("cycle_cap")):
+        return ""
+    if record.get("outcome") in ("clean", "churn"):
+        return ""
+    entries = normalize_passes(record.get("passes"))
+    if len(entries) < 2:
+        return ""
+    last = entries[-1]
+    if not last["new"] or last["late"] is None or last["fix_induced"] or last["late"] < last["new"]:
+        return ""
+    return (
+        f"Cap note: the last pass's {last['new']} new finding(s) are all on lines this "
+        "loop did not change. The reviewer is still reading the original diff, so a "
+        "higher cap is likely to surface more of the PR's own findings, not churn."
+    )
+
+
 def format_run_summary(record: dict[str, Any], *, terminal: bool = True) -> str:
     """Human-readable receipt for one loop run.
 
@@ -746,6 +874,9 @@ def format_run_summary(record: dict[str, Any], *, terminal: bool = True) -> str:
         lines.append(f"Addressed by reply: {record['addressed_by_reply']}")
     if _count(record.get("fix_induced")):
         lines.append(f"Fix-induced findings (on lines this loop changed): {_count(record['fix_induced'])}")
+    passes_line = format_passes_line(record.get("passes"))
+    if passes_line:
+        lines.append(passes_line)
     ci = record.get("ci")
     if isinstance(ci, dict) and ci.get("failing"):
         names = ", ".join(
@@ -763,6 +894,9 @@ def format_run_summary(record: dict[str, Any], *, terminal: bool = True) -> str:
     label = "Time to clean PR" if record["outcome"] == "clean" else "Time spent"
     lines.append(f"{label}: {format_duration(record['duration_seconds'])}")
     if terminal:
+        cap_note = format_cap_note(record)
+        if cap_note:
+            lines.append(cap_note)
         options = format_next_options(
             record.get("outcome", ""),
             record.get("cycles_used", 0) >= record.get("cycle_cap", 0),
@@ -980,6 +1114,22 @@ def aggregate(records: list[dict[str, Any]]) -> dict[str, Any]:
         sum(1 for c in r["cycles"] if isinstance(c, dict)) for r in runs_with_cycles
     ]
 
+    # How the cap was spent (issue #124). The first two read fields every
+    # record has; the pass metrics only runs that recorded their passes.
+    clean_runs = [r for r in records if r.get("outcome") == "clean"]
+    clean_at_cap = [
+        r for r in clean_runs
+        if _is_number(r.get("cycles_used")) and _is_number(r.get("cycle_cap"))
+        and r["cycle_cap"] > 0 and r["cycles_used"] >= r["cycle_cap"]
+    ]
+    runs_with_passes = [(r, normalize_passes(r.get("passes"))) for r in records]
+    runs_with_passes = [(r, passes) for r, passes in runs_with_passes if passes]
+    passes_to_clean = [
+        float(len(passes)) for r, passes in runs_with_passes if r.get("outcome") == "clean"
+    ]
+    later_passes = [entry for _, passes in runs_with_passes for entry in passes[1:]]
+    compared_later = [entry for entry in later_passes if entry["late"] is not None]
+
     return {
         "count": n,
         "avg_cycles": sum(cycles) / n,
@@ -992,6 +1142,16 @@ def aggregate(records: list[dict[str, Any]]) -> dict[str, Any]:
         "avg_active_cycle_time": _avg(cycle_durations),
         "avg_active_time_per_run": _avg(run_active_totals),
         "avg_cycles_per_run": _avg(cycle_counts),
+        "clean_runs": len(clean_runs),
+        "clean_at_cap": len(clean_at_cap),
+        "runs_with_passes": len(runs_with_passes),
+        "avg_passes_to_clean": _avg(passes_to_clean),
+        "clean_runs_with_passes": len(passes_to_clean),
+        # New findings on a re-review, split by where they landed. Only
+        # passes whose heads could be compared count toward either side.
+        "later_new_findings": sum(entry["new"] for entry in compared_later),
+        "late_findings": sum(entry["late"] for entry in compared_later),
+        "fix_induced_findings": sum(entry["fix_induced"] for entry in compared_later),
         "total_fetched": sum(r.get("findings_fetched", 0) for r in records),
         "total_fixed": sum(r.get("observed_fixed_count", 0) for r in records),
         "needs_human": sum(r.get("needs_human", 0) for r in records),
@@ -1042,6 +1202,25 @@ def format_stats(repo: str, stats: dict[str, Any], skipped: int = 0) -> str:
     if stats.get("avg_cycles_per_run") is not None:
         lines.append(f"Average cycles per run: {stats['avg_cycles_per_run']:.1f}")
 
+    # How the cap was spent. Absent keys (older callers) render nothing.
+    if stats.get("clean_runs"):
+        lines.append(
+            f"Clean runs that used the whole cap: {stats.get('clean_at_cap', 0)} "
+            f"of {stats['clean_runs']}"
+        )
+    if stats.get("avg_passes_to_clean") is not None:
+        n_clean = stats.get("clean_runs_with_passes", 0)
+        lines.append(
+            f"Average reviewer passes to clean: {stats['avg_passes_to_clean']:.1f}   "
+            f"(across {n_clean} clean run{'s' if n_clean != 1 else ''} that recorded passes)"
+        )
+    if stats.get("later_new_findings"):
+        lines.append(
+            f"New findings on re-review: {stats['later_new_findings']}   "
+            f"({stats.get('late_findings', 0)} late, on lines the loop did not change; "
+            f"{stats.get('fix_induced_findings', 0)} fix-induced)"
+        )
+
     lines.append(f"Findings fixed: {stats['total_fixed']} of {stats['total_fetched']}")
     lines.append(f"Human decisions needed: {stats['needs_human']}")
     if stats["addressed_by_reply"]:
@@ -1087,6 +1266,7 @@ def build_record(
     patterns: dict[str, Any] | None = None,
     fix_induced: int = 0,
     ci: dict[str, Any] | None = None,
+    passes: list[dict[str, Any]] | None = None,
     ts: str | None = None,
 ) -> dict[str, Any]:
     ts = ts or now_iso()
@@ -1133,4 +1313,8 @@ def build_record(
         # Head check summary at record time: counts and failing check names
         # only (no logs, no URLs beyond the check's own details page).
         "ci": dict(ci) if isinstance(ci, dict) else {},
+        # What each reviewer pass found (counts only): open findings, new
+        # ones, how many of the new sit on lines the loop changed
+        # (fix_induced) or did not (late), and the requests used by then.
+        "passes": normalize_passes(passes),
     }

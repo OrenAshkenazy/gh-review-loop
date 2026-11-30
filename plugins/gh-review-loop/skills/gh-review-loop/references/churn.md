@@ -1,6 +1,6 @@
 # Churn: findings on lines this loop changed
 
-Load when the fetch prints `[loop] Fix-induced: …` or `[loop] churn: …`.
+Load when the fetch prints `[loop] Fix-induced: …`, `[loop] churn: …` or `[loop] Late findings: …`.
 
 ## What the script measures
 
@@ -22,5 +22,11 @@ python3 "$GGRL_PLUGIN_ROOT/skills/gh-review-loop/scripts/fetch_gemini_threads.py
 ```
 
 Do not push or re-request first. The terminal `Next options:` offers the three honest exits: the user reviews the fix-induced findings themselves, the loop's fixes move to their own PR, or the user says *ignore churn* — then continue the cycle (fix, verify, push, re-request) with the cap as the only brake, and do not stop on churn again this session.
+
+## `[loop] Late findings: K of N` — information
+
+The opposite case, cycle 2 or later: K of the N new findings are on lines the loop did **not** change (or the reviewer was asked again about the same commit). The reviewer read more of the original diff this pass than last. Fix them as usual. It is not churn and not a stop, but each such pass spends a re-review request on a PR that was never churning, so say so if the cap is reached: the terminal receipt then adds a `Cap note:` line when the last pass's new findings were all late, which is the evidence for raising the cap rather than stopping. Nothing is printed when the heads could not be compared (`loopStatus.lateFindings: null`).
+
+The run keeps one entry per reviewer pass (new, fix-induced and late counts); the receipt shows them as `New findings per reviewer pass: 4, 3, 0`.
 
 Churn is not no-progress: no-progress means the open set did not change at all; churn means it changed into findings the loop caused. A carried-over finding that still stands is neither.

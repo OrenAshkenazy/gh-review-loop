@@ -1420,6 +1420,91 @@ def reviewer_refusal(
     }
 
 
+# How many unread posts a timed-out wait names, and how much of each.
+UNREAD_POSTS_MAX = 3
+UNREAD_EXCERPT_CHARS = 140
+
+
+def unread_reviewer_posts(
+    pull_request: dict[str, Any] | None,
+    author: str,
+    after_iso: str | None = None,
+) -> list[dict[str, Any]]:
+    """What the reviewer posted that a wait did not take for its review.
+
+    A wait ends on review activity it recognises: a review, a thread comment,
+    a review summary. Anything else the reviewer says goes unseen, and the
+    wait then burns its whole timeout on an answer that already arrived: a
+    Codex clean receipt did exactly that before the loop learned to read it
+    (issue #124). This is the watchdog for the next format nobody has seen
+    yet. It lists, newest first:
+
+    - the reviewer's top-level PR comments newer than ``after_iso`` (by their
+      edit time, so a rewritten sticky comment counts) that are neither a
+      recognised review summary nor a refusal, both of which end the wait;
+    - for a vendor asked by review request, whose wait is anchored on the
+      head: reviews submitted after ``after_iso`` for another commit.
+
+    Posts under another login of the same vendor count too. Never a verdict:
+    the caller names them and the agent reads them.
+    """
+    if not isinstance(pull_request, dict) or not author:
+        return []
+    vendor = review_vendors.vendor_for(author)
+
+    def from_reviewer(login: Any) -> bool:
+        if not isinstance(login, str) or not login:
+            return False
+        return login == author or (vendor is not None and review_vendors.vendor_for(login) is vendor)
+
+    def excerpt(body: Any) -> str:
+        # Bots open with HTML comment markers; the words are what tell the
+        # reader whether this is an answer.
+        visible = re.sub(r"<!--.*?-->", " ", str(body or ""), flags=re.DOTALL)
+        text = " ".join(visible.replace(">", " ").split())
+        return text if len(text) <= UNREAD_EXCERPT_CHARS else text[: UNREAD_EXCERPT_CHARS - 1] + "…"
+
+    recognised = {
+        str(comment.get("id") or "").partition("@")[0]
+        for comment in summary_review_comments(pull_request, author)
+    }
+    posts: list[dict[str, Any]] = []
+    for comment in (pull_request.get("comments") or {}).get("nodes") or []:
+        if not isinstance(comment, dict) or not from_reviewer((comment.get("author") or {}).get("login")):
+            continue
+        posted_at = review_vendors.comment_posted_at(comment)
+        if after_iso and posted_at <= after_iso:
+            continue
+        if comment.get("id") and str(comment["id"]) in recognised:
+            continue
+        if review_vendors.refusal_kind(comment.get("body")) is not None:
+            continue
+        posts.append({
+            "kind": "comment",
+            "at": posted_at,
+            "url": comment.get("url"),
+            "excerpt": excerpt(comment.get("body")),
+        })
+    if reviewer_resolver.trigger_kind_for(author) == "review_request":
+        head = pull_request.get("headRefOid") or ""
+        for review in (pull_request.get("reviews") or {}).get("nodes") or []:
+            if not isinstance(review, dict) or not from_reviewer((review.get("author") or {}).get("login")):
+                continue
+            submitted_at = review.get("submittedAt") or ""
+            oid = (review.get("commit") or {}).get("oid") or ""
+            if not submitted_at or (after_iso and submitted_at <= after_iso) or oid == head:
+                continue
+            posts.append({
+                "kind": "review",
+                "at": submitted_at,
+                "url": review.get("url"),
+                "excerpt": excerpt(review.get("body")),
+                "commit": oid[:7],
+            })
+    posts.sort(key=lambda post: post["at"], reverse=True)
+    return posts[:UNREAD_POSTS_MAX]
+
+
 BLOB_ANCHOR_RE = re.compile(
     r"https://github\.com/[^/\s]+/[^/\s]+/blob/[0-9a-f]+/(\S+?)#L(\d+)",
     re.IGNORECASE,
@@ -3225,6 +3310,8 @@ def run_wait_chunk(
                 "elapsed_seconds": elapsed,
                 "checks": wait["checks"],
                 "ci": ci_status(pull_request),
+                # What the reviewer did post that this wait could not read.
+                "unread": unread_reviewer_posts(pull_request, author, after_iso),
             }
             save_wait_snapshot(pr, snapshot)
             return {**snapshot, "pull_request": None}
@@ -4847,8 +4934,18 @@ def track_head_and_fix_induced(
     # The git diff runs before the lock is taken, so the lock is never held
     # across a subprocess; the head it is based on is re-read under the lock
     # only to be overwritten.
-    prev_head = read_run_tracking(pr).get("last_head_oid")
+    tracked = read_run_tracking(pr)
+    prev_head = tracked.get("last_head_oid")
     head = pull_request.get("headRefOid")
+    # The same commit read again in a LATER cycle: the reviewer was asked
+    # twice about it, and nothing the loop wrote lies between the two reads.
+    # A second fetch within one cycle proves nothing of the kind: its base
+    # moved to this cycle's head, so what it finds cannot be placed.
+    cycle = _safe_int(tracked.get("session_cycle"))
+    head_unchanged = bool(
+        isinstance(head, str) and head and prev_head == head
+        and cycle > _safe_int(tracked.get("last_head_cycle"))
+    )
     ranges = None
     if isinstance(prev_head, str) and isinstance(head, str):
         ranges = changed_line_ranges(
@@ -4872,6 +4969,7 @@ def track_head_and_fix_induced(
         run["cycle_new_findings"] = len(new_fingerprints)
         if isinstance(head, str) and head:
             run["last_head_oid"] = head
+            run["last_head_cycle"] = cycle
         entry["run"] = run
         state[key] = entry
 
@@ -4880,7 +4978,79 @@ def track_head_and_fix_induced(
         "fix_induced": induced,
         "new_findings": len(new_fingerprints),
         "compared": ranges is not None,
+        "head_unchanged": head_unchanged,
     }
+
+
+def late_findings(churn: dict[str, Any], session_cycle: Any) -> int | None:
+    """This cycle's new findings that sit on lines the loop did not change.
+
+    The opposite of fix-induced: on cycle 2 or later the reviewer raised
+    something new about code the loop never touched, so it is still reading
+    the original diff (issue #124). 0 on cycle 1, where every finding is the
+    opening review. None when the two heads could not be compared: a new
+    finding is then neither late nor fix-induced, and saying either would
+    be a guess.
+    """
+    new = _safe_int(churn.get("new_findings"))
+    if _safe_int(session_cycle) < 2 or not new:
+        return 0
+    if churn.get("head_unchanged"):
+        return new
+    if not churn.get("compared"):
+        return None
+    induced = churn.get("fix_induced")
+    return max(0, new - (len(induced) if isinstance(induced, (set, list)) else 0))
+
+
+def record_pass(
+    pr: PullRequest,
+    *,
+    session_cycle: Any,
+    findings: int,
+    new: int,
+    fix_induced: int,
+    late: int | None,
+    requests_used: int,
+) -> list[dict[str, Any]]:
+    """Fold one real fetch into the run's per-pass record; returns the passes.
+
+    A *pass* is what the reviewer said in one session cycle. A second fetch
+    in the same cycle (a recovery fetch, a late-arriving thread) adds to the
+    cycle's entry instead of opening a new one: its new findings are new
+    relative to everything seen before, so the counts add up. ``late`` stays
+    None once any fetch of the cycle could not be compared.
+    """
+    cycle = _safe_int(session_cycle)
+    if cycle < 1:
+        return []
+    key = _state_key(pr)
+
+    def mutate(state: dict[str, Any]) -> list[dict[str, Any]]:
+        entry = state.get(key)
+        entry = dict(entry) if isinstance(entry, dict) else {}
+        run = entry.get("run")
+        run = dict(run) if isinstance(run, dict) else {}
+        passes = run.get("passes")
+        passes = [dict(x) for x in passes if isinstance(x, dict)] if isinstance(passes, list) else []
+        current = next((x for x in passes if _safe_int(x.get("cycle")) == cycle), None)
+        if current is None:
+            current = {"cycle": cycle, "new": 0, "fix_induced": 0, "late": 0}
+            passes.append(current)
+        current["findings"] = max(0, int(findings))
+        current["new"] = _safe_int(current.get("new")) + max(0, int(new))
+        current["fix_induced"] = _safe_int(current.get("fix_induced")) + max(0, int(fix_induced))
+        if late is None or current.get("late") is None:
+            current["late"] = None
+        else:
+            current["late"] = _safe_int(current.get("late")) + max(0, int(late))
+        current["requests"] = max(0, int(requests_used))
+        run["passes"] = passes
+        entry["run"] = run
+        state[key] = entry
+        return passes
+
+    return mutate_sticky_state(mutate)
 
 
 def churn_detected(
@@ -5358,6 +5528,12 @@ def main() -> int:
                 enabled=color_enabled,
             )
         )
+        unread_block = metrics.format_wait_unread(
+            snapshot.get("unread") if snapshot.get("status") == "timed_out" else None,
+            author=str(snapshot.get("author", DEFAULT_AUTHOR)),
+        )
+        if unread_block:
+            print(color_loop_block(unread_block, enabled=color_enabled))
         return 0
 
     if args.stats:
@@ -5550,6 +5726,9 @@ def main() -> int:
                     wait_ci_block = metrics.format_ci_block(chunk.get("ci"))
                     if wait_ci_block:
                         print(color_loop_block(wait_ci_block, enabled=color_enabled))
+                    unread_block = metrics.format_wait_unread(chunk.get("unread"), author=args.author)
+                    if unread_block:
+                        print(color_loop_block(unread_block, enabled=color_enabled))
                 return 0
             pull_request = chunk["pull_request"]
         elif args.wait:
@@ -5577,6 +5756,10 @@ def main() -> int:
                 # The head's checks come with it: a red check may be the
                 # reason the reviewer never came.
                 timed_out_ci = ci_status(timed_out.pull_request or {})
+                # And what the reviewer did post that the wait could not read:
+                # an answer in a format the loop does not know looks exactly
+                # like no answer (issue #124).
+                unread = unread_reviewer_posts(timed_out.pull_request, args.author, args.after)
                 if args.format == "json":
                     print(
                         json.dumps(
@@ -5584,6 +5767,7 @@ def main() -> int:
                                 "status": "timed_out",
                                 "elapsed_seconds": timed_out.elapsed_seconds,
                                 "ci": timed_out_ci,
+                                "unread": unread,
                             }},
                             indent=2,
                             sort_keys=True,
@@ -5603,6 +5787,9 @@ def main() -> int:
                     wait_ci_block = metrics.format_ci_block(timed_out_ci)
                     if wait_ci_block:
                         print(color_loop_block(wait_ci_block, enabled=color_enabled))
+                    unread_block = metrics.format_wait_unread(unread, author=args.author)
+                    if unread_block:
+                        print(color_loop_block(unread_block, enabled=color_enabled))
                 return 0
         else:
             pull_request = fetch_threads(pr)
@@ -5755,6 +5942,7 @@ def main() -> int:
         # mid-cycle read-only calls.
         no_progress_flag = False
         churn: dict[str, Any] = {"fix_induced": set(), "new_findings": 0, "compared": False}
+        late_count: int | None = 0
         if not args.record_run and not args.cycle_summary and not args.stats:
             current_fp = thread_fingerprint(threads)
             try:
@@ -5778,6 +5966,22 @@ def main() -> int:
                 )
             except OSError as exc:
                 print(f"warning: could not track fix-induced findings: {exc}", file=sys.stderr)
+            # One entry per reviewer pass, so the run record can say how many
+            # passes clean took and what each one found (issue #124).
+            try:
+                pass_cycle = read_run_tracking(pr).get("session_cycle")
+                late_count = late_findings(churn, pass_cycle)
+                record_pass(
+                    pr,
+                    session_cycle=pass_cycle,
+                    findings=len(threads),
+                    new=churn["new_findings"],
+                    fix_induced=len(churn["fix_induced"]),
+                    late=late_count,
+                    requests_used=len(rereviews),
+                )
+            except OSError as exc:
+                print(f"warning: could not record the reviewer pass: {exc}", file=sys.stderr)
             try:
                 track_pattern_signatures(
                     pr,
@@ -6040,6 +6244,7 @@ def main() -> int:
                 } if clusters else None,
                 fix_induced=len(run_fix_induced),
                 ci=ci_record_fields(ci),
+                passes=run.get("passes") if isinstance(run, dict) else None,
                 **derived,
             )
             # Read the carried-over classification BEFORE the terminal branch:
@@ -6086,6 +6291,20 @@ def main() -> int:
                 new_findings=_safe_int(run.get("cycle_new_findings")) if isinstance(run, dict) else 0,
                 session_cycle=_safe_int(run.get("session_cycle")) if isinstance(run, dict) else None,
             )
+            # Late findings ride in the receipt only: unlike churn they do not
+            # change what the agent does next, and the fetch already said so.
+            current_pass = next(
+                (
+                    entry for entry in metrics.normalize_passes(record.get("passes"))
+                    if entry["cycle"] == _safe_int(record.get("session_cycle"))
+                ),
+                None,
+            )
+            late_line = metrics.format_late_findings_line(
+                late=current_pass["late"] if current_pass else 0,
+                new_findings=current_pass["new"] if current_pass else 0,
+                session_cycle=record.get("session_cycle"),
+            )
             findings_view = []
             for thread in threads:
                 comments = _iter_comments(thread)
@@ -6116,6 +6335,7 @@ def main() -> int:
                         clustering_advisory,
                         convergence_line,
                         churn_line,
+                        late_line,
                     ],
                     status=receipt_status,
                     findings_block=findings_block,
@@ -6193,6 +6413,8 @@ def main() -> int:
                     print(color_loop_block(ci_block, enabled=color_enabled))
                 if churn_line:
                     print(color_loop_block(churn_line, enabled=color_enabled))
+                if late_line:
+                    print(color_loop_block(late_line, enabled=color_enabled))
                 if findings_block:
                     print(findings_block)
             return 0
@@ -6355,6 +6577,10 @@ def main() -> int:
                                 session_cycle=read_run_tracking(pr).get("session_cycle"),
                             ),
                         },
+                        # New findings this cycle on lines the loop did not
+                        # change: the reviewer is still reading the original
+                        # diff. null when the heads could not be compared.
+                        "lateFindings": late_count,
                     },
                     "judgeResults": judge_results,
                     "humanBlocks": {
@@ -6472,6 +6698,13 @@ def main() -> int:
         )
         if churn_line:
             print(color_loop_block(churn_line, enabled=color_enabled))
+        late_line = metrics.format_late_findings_line(
+            late=late_count,
+            new_findings=churn["new_findings"],
+            session_cycle=session_cycle_n,
+        )
+        if late_line:
+            print(color_loop_block(late_line, enabled=color_enabled))
         print(color_loop_block(profile_intro_block, enabled=color_enabled))
         if planned_verification_block:
             print(color_loop_block(planned_verification_block, enabled=color_enabled))

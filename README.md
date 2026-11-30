@@ -180,6 +180,7 @@ Checkable claims, with the honest scope of each:
 | Severity ordering | Parses Codex `![P0]`–`![P3]` badges, `![critical]`–`![low]` image alt text, reviewer-leading plain-text `[P0]`–`[P3]` prefixes, and Copilot's per-review overview (`High severity` … alt text). Unrecognized markers yield `unknown`, kept by default | `thread_severity()`, `cluster_findings._severity()` |
 | Head checks (CI) | Reads the head's `statusCheckRollup`: failing and still-running checks, `[required]` from branch protection, and a `gh run view … --log-failed` command per Actions check. **Reported, never fixed.** A red check with nothing else left ends the run as `ci_failed` | `ci_status()`, `format_ci_block()` |
 | Churn detection | Each cycle diffs the previous head against the current one and tags new findings that land on lines the loop itself changed. When every new finding is one (cycle 2+), the run stops as `churn` instead of chasing its own fixes | `track_head_and_fix_induced()`, `format_churn_line()` |
+| Reviewer passes | Records what each reviewer pass found. A new finding on a line the loop did not change is *late*: the reviewer is still reading the original diff, which spends the cap on a PR that is not churning. Reported in the fetch, the receipt and `--stats`; a run that stops at the cap on late findings says so. A wait that times out names what the reviewer did post but the loop could not read as a review | `record_pass()`, `late_findings()`, `unread_reviewer_posts()` |
 | Optional judge | Second-model triage per finding (`false_positive`, `needs_human`, …). Off by default, needs an OpenAI key | `judge.py` |
 | Audit trail + local stats | One live-edited PR comment, per-run receipts, per-repo aggregates via `--stats`. Never transmitted | `metrics.py` |
 | Zero infrastructure | Stdlib Python + `gh` + `git`. No SDK, no server, no account | all scripts |
@@ -258,6 +259,9 @@ Last 10 runs
 Average re-review requests used: 1.8
 Average elapsed time to terminal outcome: 9m
 Average active time per run: 6m
+Clean runs that used the whole cap: 2 of 7
+Average reviewer passes to clean: 2.4   (across 7 clean runs that recorded passes)
+New findings on re-review: 11   (9 late, on lines the loop did not change; 2 fix-induced)
 Findings fixed: 32 of 41
 Human decisions needed: 6
 Addressed by reply: 9

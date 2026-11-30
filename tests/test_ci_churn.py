@@ -323,7 +323,9 @@ class TestTrackHeadAndFixInduced:
         result = track_head_and_fix_induced(
             PR, {"headRefOid": "a" * 40}, [], new_fingerprints={"x"},
         )
-        assert result == {"fix_induced": set(), "new_findings": 1, "compared": False}
+        assert result == {
+            "fix_induced": set(), "new_findings": 1, "compared": False, "head_unchanged": False,
+        }
         run = read_run_tracking(PR)
         assert run["last_head_oid"] == "a" * 40
         assert run["cycle_fix_induced_fps"] == [] and run["cycle_new_findings"] == 1

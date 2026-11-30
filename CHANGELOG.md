@@ -6,6 +6,34 @@ All notable changes to this project will be documented in this file. The format 
 
 ### Added
 
+- **What each reviewer pass found (#124).** Every real fetch folds into one
+  entry per session cycle: open findings, new ones, how many of the new sit
+  on lines the loop changed (fix-induced) and how many do not, and the
+  re-review requests used by then. The receipt shows them as
+  `New findings per reviewer pass: 4, 3, 0`, the run record stores them as
+  `passes` (counts only), and `--stats` reports clean runs that used the
+  whole cap, average reviewer passes to clean, and new findings on re-review
+  split into late and fix-induced. Records written before this have no
+  `passes` and still count toward the whole-cap line.
+- **Late findings.** On cycle 2 or later, a new finding on a line the loop
+  did not change (or on a commit the reviewer was asked about twice) means
+  the reviewer read more of the original diff than last time. The fetch
+  prints `[loop] Late findings: K of N …`, JSON carries
+  `loopStatus.lateFindings` (`null` when the two heads could not be
+  compared), and a run that stops at the cap with a last pass made only of
+  late findings adds a `Cap note:` line to the terminal receipt. Information
+  for the cap decision: never a stop, and the cap is unchanged.
+- **A timed-out wait names what the reviewer did post.** A wait ends on a
+  review, a thread comment or a review summary; a reviewer answer in any
+  other shape used to look like no answer and burn the whole timeout. On
+  timeout the wait now lists up to three posts by the reviewer (or another
+  login of the same vendor) newer than the request that it did not read as a
+  review: top-level comments that are neither a recognised summary nor a
+  refusal, and, for a reviewer asked by review request, reviews of a commit
+  other than the head. Printed as a `[loop] wait:` block, in JSON as
+  `wait.unread`, and kept for `--wait-heartbeat`. A quiet timeout prints
+  what it printed before.
+
 - **Verification profiles cover every project in the repository.** Detection
   used to look for one stack marker at the root, or for folders named
   `tests`, and proposed a single command. It now finds every tracked
