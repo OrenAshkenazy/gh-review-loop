@@ -204,7 +204,11 @@ def _go_package_dirs(cwd: Path, files: list[str], timeout: float) -> list[str]:
     def holds_go(folder: str) -> bool:
         if folder not in has_go:
             try:
-                has_go[folder] = any((cwd / folder).glob("*.go"))
+                # A dot or underscore file is not part of any build.
+                has_go[folder] = any(
+                    not found.name.startswith(_GO_IGNORED_DIR_PREFIXES)
+                    for found in (cwd / folder).glob("*.go")
+                )
             except OSError:
                 has_go[folder] = False
         return has_go[folder]
@@ -239,17 +243,20 @@ def _go_package_dirs(cwd: Path, files: list[str], timeout: float) -> list[str]:
 
 
 def _go_buildable_dirs(cwd: Path, directories: list[str], timeout: float) -> set[Path] | None:
-    """The directories among ``directories`` the default build has Go files in.
+    """The directories among ``directories`` the default build does not exclude.
 
     None when ``go list`` cannot say (no go toolchain, not a module, a
     timeout): the caller then keeps every directory.
     """
     # CgoFiles: a package whose files all import "C" has no GoFiles.
-    # InvalidGoFiles: a file the go tool cannot place (a malformed build
-    # constraint) is in none of the other lists, and its package must stay so
-    # the check fails on it. Only IgnoredGoFiles means "not in this build".
+    # A folder is dropped only for the one reason `go test` would fail on it
+    # unfairly: its files are all in IgnoredGoFiles (another tag or target).
+    # A file the go tool cannot place (a malformed build constraint) is in
+    # InvalidGoFiles, or in no list at all (go list fills that field only
+    # sometimes); its package stays, so the check fails on it.
     template = (
-        "{{if or .GoFiles .CgoFiles .TestGoFiles .XTestGoFiles .InvalidGoFiles}}{{.Dir}}{{end}}"
+        "{{if or .GoFiles .CgoFiles .TestGoFiles .XTestGoFiles .InvalidGoFiles"
+        " (not .IgnoredGoFiles)}}{{.Dir}}{{end}}"
     )
     try:
         proc = subprocess.run(  # noqa: S603,S607 - fixed argv, no shell

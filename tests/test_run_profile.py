@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 
 import pytest
@@ -772,9 +773,31 @@ def test_buildable_folders_include_cgo_only_packages(tmp_path, monkeypatch):
     assert dirs == {(tmp_path / "a").resolve()}
     template = seen["argv"][seen["argv"].index("-f") + 1]
     assert ".CgoFiles" in template and ".GoFiles" in template and ".TestGoFiles" in template
-    # A file with a malformed build constraint is in InvalidGoFiles alone:
+    # Only "every file is excluded by a build constraint" drops a folder. A
+    # file with a malformed constraint is in InvalidGoFiles or in no list:
     # its package stays, so the check fails on it instead of skipping it.
-    assert ".InvalidGoFiles" in template and ".IgnoredGoFiles" not in template
+    assert ".InvalidGoFiles" in template and "(not .IgnoredGoFiles)" in template
+
+
+@pytest.mark.skipif(shutil.which("go") is None, reason="needs the go toolchain")
+def test_go_list_keeps_an_invalid_package_and_drops_an_excluded_one(tmp_path):
+    files = {
+        "go.mod": "module x\ngo 1.21\n",
+        "x.go": "package x\n",
+        "bad/b.go": "//go:build (\n\npackage bad\n",
+        "tagged/t.go": "//go:build wasm\n\npackage tagged\n",
+        "mixed/b.go": "//go:build (\n\npackage mixed\n",
+        "mixed/t.go": "//go:build wasm\n\npackage mixed\n",
+        "under/_skip.go": "package under\n",
+    }
+    for rel, content in files.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(content)
+    packages = run_profile_module._go_package_dirs(
+        tmp_path, ["x.go", "bad/b.go", "tagged/t.go", "mixed/b.go", "under/_skip.go"], 60
+    )
+    # under/_skip.go is not a Go file of any package: it belongs to the root.
+    assert packages == [".", "./bad", "./mixed"]
 
 
 def test_a_changed_module_file_reaches_every_package(tmp_path, no_go_list):
