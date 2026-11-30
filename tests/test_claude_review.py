@@ -1453,6 +1453,54 @@ def test_a_count_with_too_few_inline_threads_stays_unread(ci_reviewer):
                             known_thread_ids={"11"}) == "overview_unparseable"
 
 
+def test_a_finding_listed_and_posted_inline_is_counted_once(ci_reviewer):
+    """One warning and one suggestion counted; the summary lists the
+    suggestion and the job also posted it on its line. The warning was never
+    fetched, so the count is not accounted for."""
+    inline = _inline("T1", 11, "2026-11-29T10:04:10Z", body="**Suggestion**: rename the helper")
+    path = inline.get("path") or inline["comments"]["nodes"][0].get("path")
+    line = inline.get("line") or inline["comments"]["nodes"][0].get("line")
+    assert path and isinstance(line, int)
+    summary = (
+        "0 critical, 1 warning, 1 suggestion — comment\n\n"
+        f"- `{path}:{line}` — **Suggestion:** rename the helper"
+    )
+    pull = _pr(
+        comments=[_comment(summary, "2026-11-29T10:05:00Z", author=ci_reviewer)],
+        threads=[inline], head=NEW_HEAD, committed="2026-11-29T10:00:00Z",
+    )
+    assert len(parse_summary_comment(summary)["findings"]) == 1
+    overview = reviewer_overview_for(pull, ci_reviewer)
+
+    assert overview["complete"] is False
+    assert clean_blocked_by([], overview, head_review_vendor=True,
+                            known_thread_ids={"11"}) == "overview_unparseable"
+
+
+def test_distinct_finding_count_merges_what_a_summary_repeats():
+    count = fgt._distinct_finding_count
+    listed = {"path": "src/a.py", "line": 7}
+    unlocated = {"path": "(review comment)", "line": None}
+    assert count([], [("11", "src/a.py", 7), ("12", "src/b.py", 3)]) == 2
+    assert count([listed], [("11", "src/a.py", 7)]) == 1
+    assert count([listed], [("11", "src/a.py", 9)]) == 2
+    assert count([{"path": "src/a.py", "line": None}], [("11", "src/a.py", 9)]) == 1
+    # A finding with no location could be the thread: it is not a second one.
+    assert count([unlocated], [("11", "src/a.py", 7)]) == 1
+    assert count([unlocated, unlocated], [("11", "src/a.py", 7)]) == 2
+
+
+def test_conflicting_unlabelled_tallies_take_the_larger_count():
+    body = (
+        "Previous run: 0 Critical, 0 Warnings, 0 Suggestions\n\n"
+        "Current run: 0 Critical, 1 Warning, 0 Suggestions — Request changes\n"
+    )
+    assert fgt.summary_verdict_tally(body) == 1
+    parsed = parse_summary_comment(body)
+    assert parsed["declared_findings"] == 1
+    assert parsed["complete"] is False
+
+
 def test_threads_of_an_earlier_round_do_not_account_for_this_rounds_count(ci_reviewer):
     pull = _pr(
         comments=[

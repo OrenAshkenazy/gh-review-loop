@@ -112,7 +112,10 @@ The script emits `warning: ... hit page limit ...` to stderr if any GraphQL page
 # Statuses: waiting, settling, ready (same call returns the threads),
 # timed_out, refused.
 # - refused, kind: withdrawn -> terminal: record --outcome human --gemini-unconfirmed.
-# - refused, kind: quota_exhausted -> ask the user now (stop the loop, or
-#   upgrade/add credits then re-run the same wait); do NOT re-request the review.
+# - refused, kind: quota_exhausted -> ask the user now: stop the loop, or
+#   upgrade/add credits and retry. Retry = re-run the same wait (comment
+#   vendors; do NOT re-request), or a fresh request_rereview.py request then
+#   --wait --after its created_at (review-request vendors, e.g. Copilot: the
+#   refusal is the head's review and answers every wait until re-requested).
 # - timed_out -> record --gemini-unconfirmed; do not guess clean. Say the wait
 #   timed out — never invent feedback.
