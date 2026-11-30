@@ -1494,10 +1494,13 @@ def unread_reviewer_posts(
         if comment.get("id") and str(comment["id"]) in recognised:
             continue
         # A refusal ends the wait only when ``reviewer_refusal`` sees it, and
-        # that reads creation time. A sticky comment rewritten into a refusal
-        # after the request is one it misses, so it is listed here instead of
-        # vanishing from both (Codex, PR #133).
-        refusal_seen = not after_iso or (comment.get("createdAt") or "") > after_iso
+        # that reads the selected login's comments by creation time. A sticky
+        # comment rewritten into a refusal after the request, or a refusal
+        # under another login of the vendor, is one it misses, so it is
+        # listed here instead of vanishing from both (Codex, PR #133).
+        refusal_seen = (comment.get("author") or {}).get("login") == author and (
+            not after_iso or (comment.get("createdAt") or "") > after_iso
+        )
         if refusal_seen and review_vendors.refusal_kind(comment.get("body")) is not None:
             continue
         post = {

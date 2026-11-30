@@ -583,6 +583,15 @@ class TestUnreadReviewerPosts:
         assert [post["at"] for post in posts] == ["2026-11-06T10:04:00Z"]
         assert "usage limits" in posts[0]["excerpt"]
 
+    def test_a_refusal_under_another_login_of_the_vendor_is_listed(self):
+        # reviewer_refusal matches the selected login exactly.
+        body = "You have reached your Codex usage limits for code reviews."
+        payload = _wait_payload([
+            _comment("chatgpt-codex-connector[bot]", "2026-11-06T10:03:00Z", body),
+        ])
+        assert fgt.reviewer_refusal(payload, CODEX, after_iso=AFTER) is None
+        assert len(unread_reviewer_posts(payload, CODEX, AFTER)) == 1
+
     def test_a_refusal_is_not_unread(self):
         body = "You have reached your Codex usage limits for code reviews."
         assert fgt.review_vendors.refusal_kind(body) is not None
