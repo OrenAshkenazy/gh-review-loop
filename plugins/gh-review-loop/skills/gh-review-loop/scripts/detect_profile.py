@@ -536,18 +536,24 @@ _ESLINT_FLAT_CONFIGS = tuple(
 _ESLINT_SKIP_UNCONFIGURED = "--no-warn-ignored"
 
 
-def _eslint_changed_command(script: Any, manager: str) -> str | None:
-    """A lint script as a command that lints only the changed files.
+def _eslint_changed_command(script: Any, manager: str) -> tuple[str, list[str]] | None:
+    """A lint script as ``(command, paths)`` that lints only the changed files.
 
     The script's own options are kept (``--max-warnings 0`` and ``--config``
     are the lint policy, not the target) and only its path operands give way
     to the ``{files}`` placeholder. Every changed file is handed over and
     ESLint's own configuration decides which of them it lints: a list of
-    extensions kept here would miss the ``**/*.vue`` a config selects. None
-    when the script is not a single ESLint call whose every option is known:
-    a chained second checker or an unknown option cannot be narrowed without
-    changing what the script enforces, and the whole script is then the
-    check.
+    extensions kept here would miss the ``**/*.vue`` a config selects.
+    ``paths`` are the script's own targets (``eslint src`` lints ``src``
+    only): a changed file outside them is not handed over. Empty when the
+    script targets the whole project.
+
+    None when the narrowed command would not enforce what the script does,
+    and the whole script is then the check: it is not a single ESLint call
+    whose every option is known (a chained second checker, an unknown
+    option), a target is a glob or leaves the project, or it allows some
+    warnings (``--max-warnings 5`` counts across every file, and the changed
+    files run in batches that would each get the allowance).
     """
     if not isinstance(script, str):
         return None
@@ -558,28 +564,50 @@ def _eslint_changed_command(script: Any, manager: str) -> str | None:
     if not tokens or tokens[0] != "eslint" or any(re.search(r"[;&|$`<>]", token) for token in tokens):
         return None
     options: list[str] = []
+    paths: list[str] = []
+    whole_project = False
     index = 1
     while index < len(tokens):
         token = tokens[index]
         index += 1
         if not token.startswith("-"):
-            continue  # a path operand: the changed files replace it
-        name, has_value, _value = token.partition("=")
+            # A path operand: the changed files under it replace it.
+            if (
+                re.search(r"[*?\[\]{}!\\]", token)
+                or token.startswith(("/", "~"))
+                or ".." in token.split("/")
+            ):
+                return None
+            target = _posix_directory(token)
+            whole_project = whole_project or target == "."
+            if target not in paths:
+                paths.append(target)
+            continue
+        name, has_value, value = token.partition("=")
         if name in _ESLINT_VALUE_OPTIONS:
             if not has_value:
                 if index >= len(tokens):
                     return None
-                options.extend([token, tokens[index]])
+                value = tokens[index]
                 index += 1
+                options.extend([token, value])
             else:
                 options.append(token)
+            if name == "--max-warnings":
+                try:
+                    allowed = int(value)
+                except ValueError:
+                    return None
+                if allowed > 0:
+                    return None
         elif token in _ESLINT_FLAG_OPTIONS:
             options.append(token)
         else:
             return None
     if _ESLINT_SKIP_UNCONFIGURED not in options:
         options.append(_ESLINT_SKIP_UNCONFIGURED)
-    return " ".join([f"{_NODE_EXEC[manager]} eslint", shlex.join(options), FILES_PLACEHOLDER])
+    command = " ".join([f"{_NODE_EXEC[manager]} eslint", shlex.join(options), FILES_PLACEHOLDER])
+    return command, ([] if whole_project else paths)
 
 
 def _detect_node(root: Path) -> dict[str, Any]:
@@ -609,7 +637,9 @@ def _detect_node(root: Path) -> dict[str, Any]:
         ):
             narrowed = _eslint_changed_command(scripts.get("lint"), manager)
         if narrowed is not None:
-            lint["changed_command"] = narrowed
+            lint["changed_command"], lint_paths = narrowed
+            if lint_paths:
+                lint["paths"] = lint_paths
         checks.append(lint)
     typecheck = next((name for name in _NODE_TYPECHECK_SCRIPTS if name in scripts), None)
     if typecheck is not None:
@@ -716,6 +746,9 @@ def _changed(check: dict[str, Any]) -> dict[str, Any]:
     changed_command = check.get("changed_command")
     if isinstance(changed_command, str) and changed_command:
         out["command"] = changed_command
+        paths = check.get("paths")
+        if isinstance(paths, list) and paths:
+            out["paths"] = list(paths)
     out["scope"] = "changed"
     return out
 

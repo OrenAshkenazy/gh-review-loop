@@ -614,6 +614,23 @@ def test_node_eslint_decides_which_changed_files_it_lints(tmp_path):
     assert "extensions" not in changed
 
 
+def test_node_eslint_targets_bound_the_changed_files(tmp_path):
+    # `eslint src` leaves examples/ alone; so must the narrowed check.
+    _flat_eslint_package(tmp_path, {"lint": "eslint ./src/ scripts/build.js --max-warnings 0"})
+    lint = detect(tmp_path)["candidate_checks"][0]
+    assert lint["changed_command"] == "npx eslint --max-warnings 0 --no-warn-ignored {files}"
+    assert lint["paths"] == ["src", "scripts/build.js"]
+    changed = build_presets(detect(tmp_path)["candidate_checks"])[1]["checks"][0]
+    assert changed["paths"] == ["src", "scripts/build.js"]
+
+
+@pytest.mark.parametrize("script", ["eslint .", "eslint", "eslint src ."])
+def test_node_eslint_whole_project_target_has_no_paths(tmp_path, script):
+    _flat_eslint_package(tmp_path, {"lint": script})
+    lint = detect(tmp_path)["candidate_checks"][0]
+    assert "changed_command" in lint and "paths" not in lint
+
+
 def test_node_eslint_without_a_flat_config_stays_whole(tmp_path):
     # An eslintrc project: ESLint lints every file it is handed, and which
     # extensions the script covers depends on its config's overrides.
@@ -657,6 +674,10 @@ def test_node_eslint_option_with_equals_is_kept(tmp_path):
     "eslint . --some-future-option x",     # may take a value: cannot tell operand from value
     "cross-env CI=1 eslint .",             # not a plain ESLint call
     "eslint . --max-warnings",             # value missing
+    "eslint . --max-warnings 5",           # an allowance counted across all files, not per batch
+    "eslint . --max-warnings=1",
+    "eslint 'src/**/*.js'",                # a glob target: which changed files it covers is unknown
+    "eslint ../shared",                    # a target outside the project
     "eslint 'unterminated",
 ])
 def test_node_lint_script_that_cannot_be_narrowed_stays_whole(tmp_path, script):

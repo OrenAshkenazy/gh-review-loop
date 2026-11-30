@@ -292,8 +292,22 @@ def _expand_changed(
             out.extend(values_for.get(token, [token]))
         return out
 
+    # ``paths``: the files or folders (relative to the check's directory) a
+    # ``{files}`` check is limited to, as its original command was.
+    paths = check.get("paths")
+    targets = (
+        [_normalize_directory(p) for p in paths if isinstance(p, str) and p]
+        if isinstance(paths, list) else []
+    )
+    if "." in targets:
+        targets = []
     if owned is None:
-        return [fill({PACKAGES_PLACEHOLDER: ["./..."], FILES_PLACEHOLDER: ["."]})]
+        return [fill({PACKAGES_PLACEHOLDER: ["./..."], FILES_PLACEHOLDER: targets or ["."]})]
+    if targets:
+        owned = [
+            path for path in owned
+            if any(path == target or path.startswith(target + "/") for target in targets)
+        ]
     extensions = check.get("extensions")
     if isinstance(extensions, list) and extensions:
         suffixes = tuple(e for e in extensions if isinstance(e, str) and e)
