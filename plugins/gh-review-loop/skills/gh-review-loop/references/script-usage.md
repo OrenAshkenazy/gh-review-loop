@@ -20,8 +20,9 @@ python3 "$GGRL_PLUGIN_ROOT/skills/gh-review-loop/scripts/fetch_gemini_threads.py
 python3 "$GGRL_PLUGIN_ROOT/skills/gh-review-loop/scripts/fetch_gemini_threads.py" --wait
 
 # Wait for a NEW reviewer response after a re-review request (cycle 2+).
-# --after <request timestamp> ignores prior-cycle activity and waits for the
-# new review to settle, so the fetch never reads a half-posted re-review.
+# --after <request timestamp> ignores prior-cycle activity and waits until the
+# new review has been quiet for --quiet-period, so the fetch is unlikely to
+# read a half-posted re-review (a stability check, not a guarantee).
 # PRIMARY USE: a BACKGROUND Bash task on runtimes with task completion
 # notifications (Claude Code) — one turn per wait. It writes a liveness
 # heartbeat to stderr every ~60s; refusals and timeouts end the captured
