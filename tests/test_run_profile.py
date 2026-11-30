@@ -481,6 +481,30 @@ def test_files_placeholder_becomes_the_changed_files_with_the_extensions(tmp_pat
     assert _args(tmp_path) == ["--flag", "src/a.ts", "src/b.tsx"]
 
 
+def test_files_placeholder_stays_inside_the_checks_paths(tmp_path):
+    # `eslint src` never linted examples/: the narrowed check must not either.
+    _touch(tmp_path, "src/a.js", "src/deep/b.js", "srcs/c.js", "examples/demo.js", "one.js")
+    prof = _profile([
+        {"name": "lint", "command": f"{_RECORD} {{files}}", "required": True,
+         "scope": "changed", "paths": ["./src/", "one.js"]},
+    ])
+    result = run_profile(
+        prof, tmp_path, ["src/a.js", "src/deep/b.js", "srcs/c.js", "examples/demo.js", "one.js"]
+    )
+    assert result.verification == "passed"
+    assert _args(tmp_path) == ["src/a.js", "src/deep/b.js", "one.js"]
+
+
+def test_only_files_outside_the_checks_paths_skips_it(tmp_path):
+    _touch(tmp_path, "src/a.js", "examples/demo.js")
+    prof = _profile([
+        {"name": "lint", "command": f"{_RECORD} {{files}}", "required": True,
+         "scope": "changed", "paths": ["src"]},
+    ])
+    result = run_profile(prof, tmp_path, ["examples/demo.js"])
+    assert result.checks[0].status == "skipped"
+
+
 def test_files_placeholder_leaves_out_deleted_files(tmp_path):
     _touch(tmp_path, "src/a.ts")
     prof = _profile([
