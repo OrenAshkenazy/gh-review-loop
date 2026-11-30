@@ -3,12 +3,11 @@
 Resolve `$GGRL_PLUGIN_ROOT` first (see SKILL.md — run as its own Bash call). All commands below assume it is exported.
 
 ```bash
-# Default fetch: resolves unresolved outdated reviewer threads AND
-# addressed-by-reply threads (substantive non-bot reply, >=30 chars) before
-# printing current feedback. The re-review cap does not block this cleanup.
-# Delta mode: threads unchanged since the previous cycle collapse to one line;
-# any change (new reply, edited body, moved anchor) renders full. The output
-# ends with the profile-intro + planned-verification blocks (relay from here).
+# Default fetch: resolves outdated reviewer threads AND addressed-by-reply
+# threads (substantive non-bot reply, >=30 chars) before printing current
+# feedback; the cap does not block this cleanup. Delta mode: threads unchanged
+# since the previous cycle collapse to one line; any change renders full. The
+# output ends with the profile-intro + planned-verification blocks (relay them).
 python3 "$GGRL_PLUGIN_ROOT/skills/gh-review-loop/scripts/fetch_gemini_threads.py"
 
 # Full render, ignoring the delta baseline. Use once after a resumed session
@@ -16,20 +15,17 @@ python3 "$GGRL_PLUGIN_ROOT/skills/gh-review-loop/scripts/fetch_gemini_threads.py
 # standard truncation cap.
 python3 "$GGRL_PLUGIN_ROOT/skills/gh-review-loop/scripts/fetch_gemini_threads.py" --full
 
-# Wait for configured reviewer activity to appear (cycle 1 / initial review).
-# No --after → returns as soon as activity is present; it does NOT wait for a
-# quiet/settle period — at the initial review there either are comments or
-# there aren't.
+# Wait for the first review (cycle 1). No --after → returns as soon as
+# activity is present, with no settle period.
 python3 "$GGRL_PLUGIN_ROOT/skills/gh-review-loop/scripts/fetch_gemini_threads.py" --wait
 
 # Wait for a NEW reviewer response after a re-review request (cycle 2+).
-# Pass the re-review comment timestamp so prior-cycle activity is ignored.
-# WITH --after the wait settles (waits for the new review to stabilize) so a
-# fast-forward fetch doesn't catch a half-posted re-review.
-# PRIMARY USE: run this as a BACKGROUND Bash task on runtimes with task
-# completion notifications (Claude Code) — one turn per wait. It writes a
-# one-line liveness heartbeat to stderr every ~60s; refusals and timeouts end
-# the captured output with a deterministic relayable block (exit 0).
+# --after <request timestamp> ignores prior-cycle activity and waits for the
+# new review to settle, so the fetch never reads a half-posted re-review.
+# PRIMARY USE: a BACKGROUND Bash task on runtimes with task completion
+# notifications (Claude Code) — one turn per wait. It writes a liveness
+# heartbeat to stderr every ~60s; refusals and timeouts end the captured
+# output with a deterministic relayable block (exit 0).
 python3 "$GGRL_PLUGIN_ROOT/skills/gh-review-loop/scripts/fetch_gemini_threads.py" \
     --wait --after "$REREVIEW_AT" --timeout 1800
 
