@@ -1493,7 +1493,12 @@ def unread_reviewer_posts(
             continue
         if comment.get("id") and str(comment["id"]) in recognised:
             continue
-        if review_vendors.refusal_kind(comment.get("body")) is not None:
+        # A refusal ends the wait only when ``reviewer_refusal`` sees it, and
+        # that reads creation time. A sticky comment rewritten into a refusal
+        # after the request is one it misses, so it is listed here instead of
+        # vanishing from both (Codex, PR #133).
+        refusal_seen = not after_iso or (comment.get("createdAt") or "") > after_iso
+        if refusal_seen and review_vendors.refusal_kind(comment.get("body")) is not None:
             continue
         post = {
             "kind": "comment",
@@ -4936,6 +4941,31 @@ def fix_induced_findings(
     return induced
 
 
+def unplaced_findings(
+    threads: list[dict[str, Any]], *, new_fingerprints: set[str]
+) -> set[str]:
+    """Fingerprints of new findings no changed-line range can be held against.
+
+    A finding from a review body or a summary comment with no line, or one
+    on the base side of the diff, has no head-side anchor: it is neither on
+    the loop's changes nor provably off them. Counting it as late would
+    report an unknown location as evidence of untouched lines (Codex, PR
+    #133). A fingerprint is placed as soon as one thread carrying it is.
+    """
+    placed: set[str] = set()
+    seen: set[str] = set()
+    for thread in threads:
+        if not isinstance(thread, dict):
+            continue
+        fingerprint = finding_fingerprint(thread)
+        if fingerprint not in new_fingerprints:
+            continue
+        seen.add(fingerprint)
+        if _thread_anchor_lines(thread) is not None and isinstance(thread.get("path"), str):
+            placed.add(fingerprint)
+    return (seen - placed) | (new_fingerprints - seen)
+
+
 def track_head_and_fix_induced(
     pr: PullRequest,
     pull_request: dict[str, Any],
@@ -5001,6 +5031,8 @@ def track_head_and_fix_induced(
         "new_findings": len(new_fingerprints),
         "compared": ranges is not None,
         "head_unchanged": head_unchanged,
+        # New findings with no head-side line to compare: neither kind.
+        "unplaced": len(unplaced_findings(threads, new_fingerprints=new_fingerprints)),
     }
 
 
@@ -5012,7 +5044,9 @@ def late_findings(churn: dict[str, Any], session_cycle: Any) -> int | None:
     the original diff (issue #124). 0 on cycle 1, where every finding is the
     opening review. None when the two heads could not be compared: a new
     finding is then neither late nor fix-induced, and saying either would
-    be a guess.
+    be a guess. For the same reason a new finding with no head-side line
+    (``unplaced``) counts toward neither, except when the commit itself did
+    not change: then nothing the loop wrote is in it at all.
     """
     new = _safe_int(churn.get("new_findings"))
     if _safe_int(session_cycle) < 2 or not new:
@@ -5022,7 +5056,10 @@ def late_findings(churn: dict[str, Any], session_cycle: Any) -> int | None:
     if not churn.get("compared"):
         return None
     induced = churn.get("fix_induced")
-    return max(0, new - (len(induced) if isinstance(induced, (set, list)) else 0))
+    induced_n = len(induced) if isinstance(induced, (set, list)) else 0
+    # A finding with no comparable anchor is not counted as late: only the
+    # ones that provably sit off the changed lines are.
+    return max(0, new - induced_n - _safe_int(churn.get("unplaced")))
 
 
 def record_pass(

@@ -25,7 +25,7 @@ Do not push or re-request first. The terminal `Next options:` offers the three h
 
 ## `[loop] Late findings: K of N` — information
 
-The opposite case, cycle 2 or later: K of the N new findings are on lines the loop did **not** change (or the reviewer was asked again about the same commit). The reviewer read more of the original diff this pass than last. Fix them as usual. It is not churn and not a stop, but each such pass spends a re-review request on a PR that was never churning, so say so if the cap is reached: the terminal receipt then adds a `Cap note:` line when the last pass's new findings were all late, which is the evidence for raising the cap rather than stopping. Nothing is printed when the heads could not be compared (`loopStatus.lateFindings: null`).
+The opposite case, cycle 2 or later: K of the N new findings are on lines the loop did **not** change (or the reviewer was asked again about the same commit). The reviewer read more of the original diff this pass than last. Fix them as usual. It is not churn and not a stop, but each such pass spends a re-review request on a PR that was never churning, so say so if the cap is reached: the terminal receipt then adds a `Cap note:` line when the last pass's new findings were all late, which is the evidence for raising the cap rather than stopping. Nothing is printed when the heads could not be compared (`loopStatus.lateFindings: null`); a new finding with no line on the head (a review-body or summary finding, a comment on a deleted line) counts as neither late nor fix-induced.
 
 The run keeps one entry per reviewer pass (new, fix-induced and late counts); the receipt shows them as `New findings per reviewer pass: 4, 3, 0`.
 

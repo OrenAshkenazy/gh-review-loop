@@ -39,10 +39,10 @@ PR = PullRequest(owner="acme", repo="widget", number=7)
 AFTER = "2026-11-06T10:00:00Z"
 
 
-def _churn(new=0, induced=(), *, compared=False, head_unchanged=False):
+def _churn(new=0, induced=(), *, compared=False, head_unchanged=False, unplaced=0):
     return {
         "fix_induced": set(induced), "new_findings": new,
-        "compared": compared, "head_unchanged": head_unchanged,
+        "compared": compared, "head_unchanged": head_unchanged, "unplaced": unplaced,
     }
 
 
@@ -72,6 +72,13 @@ class TestLateFindings:
 
     def test_a_missing_cycle_reads_as_the_first(self):
         assert late_findings(_churn(3, compared=True), None) == 0
+
+    def test_a_finding_with_no_line_is_neither_late_nor_fix_induced(self):
+        assert late_findings(_churn(3, {"a"}, compared=True, unplaced=1), 2) == 1
+        assert late_findings(_churn(2, compared=True, unplaced=2), 2) == 0
+
+    def test_on_an_unchanged_commit_even_an_unplaced_finding_is_late(self):
+        assert late_findings(_churn(2, head_unchanged=True, unplaced=2), 2) == 2
 
 
 def _set_cycle(n):
@@ -109,6 +116,54 @@ class TestHeadUnchanged:
         _set_cycle(2)
         moved = fgt.track_head_and_fix_induced(PR, {"headRefOid": "b" * 40}, [], new_fingerprints={"x"})
         assert moved["head_unchanged"] is False
+
+
+class TestUnplacedFindings:
+    def _t(self, tid, body, **fields):
+        return {"id": tid, "path": "src/x.py", "line": 5,
+                "comments": [{"author": {"login": BOT}, "body": body}], **fields}
+
+    def test_no_line_no_path_and_base_side_are_unplaced(self):
+        anchored = self._t("t1", "anchored")
+        no_line = self._t("t2", "from the review body", line=None)
+        no_path = self._t("t3", "no file", path=None)
+        left = self._t("t4", "on a deleted line", diffSide="LEFT")
+        threads = [anchored, no_line, no_path, left]
+        new = {fgt.finding_fingerprint(t) for t in threads}
+        assert fgt.unplaced_findings(threads, new_fingerprints=new) == new - {
+            fgt.finding_fingerprint(anchored)
+        }
+
+    def test_an_original_line_is_an_anchor(self):
+        thread = self._t("t1", "moved", line=None, originalLine=9)
+        new = {fgt.finding_fingerprint(thread)}
+        assert fgt.unplaced_findings([thread], new_fingerprints=new) == set()
+
+    def test_one_anchored_copy_places_the_finding(self):
+        loose = self._t("t1", "same text", line=None)
+        anchored = self._t("t2", "same text")
+        new = {fgt.finding_fingerprint(loose)}
+        assert fgt.unplaced_findings([loose, anchored], new_fingerprints=new) == set()
+
+    def test_carried_findings_are_not_counted(self):
+        carried = self._t("t1", "old one", line=None)
+        assert fgt.unplaced_findings([carried], new_fingerprints=set()) == set()
+
+    def test_the_fetch_keeps_a_lineless_finding_out_of_the_late_count(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("GGRL_STATE_DIR", str(tmp_path))
+        _set_cycle(1)
+        fgt.track_head_and_fix_induced(PR, {"headRefOid": "a" * 40}, [], new_fingerprints=set())
+        _set_cycle(2)
+        monkeypatch.setattr(fgt, "repo_root_for_history", lambda pull_request, cwd=None: Path("/repo"))
+        monkeypatch.setattr(fgt, "changed_line_ranges", lambda prev, head, *, cwd: {"src/x.py": [(40, 41)]})
+        anchored = self._t("t1", "anchored")
+        loose = self._t("t2", "from the summary", line=None)
+        new = {fgt.finding_fingerprint(anchored), fgt.finding_fingerprint(loose)}
+        churn = fgt.track_head_and_fix_induced(
+            PR, {"headRefOid": "b" * 40}, [anchored, loose], new_fingerprints=new,
+        )
+        assert churn["compared"] is True and churn["unplaced"] == 1
+        assert late_findings(churn, 2) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -517,11 +572,24 @@ class TestUnreadReviewerPosts:
         payload = _wait_payload([_comment(BOT, "2026-11-01T08:00:00Z", "hello")])
         assert len(unread_reviewer_posts(payload, BOT, None)) == 1
 
+    def test_a_sticky_comment_rewritten_into_a_refusal_is_listed(self):
+        # reviewer_refusal reads creation time and misses it, so the wait
+        # times out: the unread list must not hide it too.
+        body = "You have reached your Codex usage limits for code reviews."
+        comment = _comment(CODEX, "2026-11-01T08:00:00Z", body, edited="2026-11-06T10:04:00Z")
+        payload = _wait_payload([comment])
+        assert fgt.reviewer_refusal(payload, CODEX, after_iso=AFTER) is None
+        posts = unread_reviewer_posts(payload, CODEX, AFTER)
+        assert [post["at"] for post in posts] == ["2026-11-06T10:04:00Z"]
+        assert "usage limits" in posts[0]["excerpt"]
+
     def test_a_refusal_is_not_unread(self):
         body = "You have reached your Codex usage limits for code reviews."
         assert fgt.review_vendors.refusal_kind(body) is not None
         payload = _wait_payload([_comment(CODEX, "2026-11-06T10:03:00Z", body)])
+        assert fgt.reviewer_refusal(payload, CODEX, after_iso=AFTER) is not None
         assert unread_reviewer_posts(payload, CODEX, AFTER) == []
+        assert unread_reviewer_posts(payload, CODEX, None) == []
 
     def test_a_recognised_summary_is_not_unread(self):
         claude = "claude"

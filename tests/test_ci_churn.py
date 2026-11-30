@@ -325,6 +325,8 @@ class TestTrackHeadAndFixInduced:
         )
         assert result == {
             "fix_induced": set(), "new_findings": 1, "compared": False, "head_unchanged": False,
+            # No thread carries the fingerprint, so it has no line to compare.
+            "unplaced": 1,
         }
         run = read_run_tracking(PR)
         assert run["last_head_oid"] == "a" * 40
