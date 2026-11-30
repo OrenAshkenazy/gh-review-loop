@@ -189,9 +189,10 @@ def _go_package_dirs(cwd: Path, files: list[str], timeout: float) -> list[str]:
     Any changed file counts, not only ``.go`` ones: a package embeds assets
     (``//go:embed``) and reads ``testdata``, so each file is given to the
     nearest folder at or above it that holds Go files. A changed ``go.mod``
-    or ``go.sum`` reaches every package (``./...``). Folders the go tool
-    ignores (``vendor``, dot and underscore folders) are left out, and a
-    file under ``testdata`` belongs to the package that folder sits in.
+    or ``go.sum`` reaches every package (``./...``). A folder the go tool
+    ignores (``vendor``, ``testdata``, a dot or underscore folder) is never a
+    package, but a package above it can embed or read what it holds: a file
+    under one belongs to the package that folder sits in.
     ``go list`` then drops the folders the default build sees no Go file in
     (built only under another tag or target), which ``go test`` would fail
     on; when it cannot run, the list is used as is.
@@ -211,10 +212,10 @@ def _go_package_dirs(cwd: Path, files: list[str], timeout: float) -> list[str]:
     directories: list[str] = []
     for path in files:
         parts = path.split("/")[:-1]
-        if any(part == "vendor" or part.startswith(_GO_IGNORED_DIR_PREFIXES) for part in parts):
-            continue
-        if "testdata" in parts:
-            parts = parts[:parts.index("testdata")]
+        for depth, part in enumerate(parts):
+            if part in ("vendor", "testdata") or part.startswith(_GO_IGNORED_DIR_PREFIXES):
+                parts = parts[:depth]
+                break
         while True:
             folder = "/".join(parts)
             if holds_go(folder):
