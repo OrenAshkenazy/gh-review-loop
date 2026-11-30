@@ -301,7 +301,27 @@ def _is_workspace_member(root: Path, directory: str, workspace: str) -> bool:
     relative = directory if workspace == "." else directory[len(workspace) + 1:]
     if any(relative == path or relative.startswith(path + "/") for path in exclude):
         return False
-    return any(fnmatch.fnmatchcase(relative, pattern) for pattern in members)
+    return any(_path_glob_matches(pattern, relative) for pattern in members)
+
+
+def _path_glob_matches(pattern: str, path: str) -> bool:
+    """Whether ``path`` matches ``pattern`` the way Cargo expands a member glob.
+
+    Component by component: ``*`` stays inside one path component, so
+    ``crates/*`` is the crates directly under ``crates`` and not a crate
+    nested deeper. ``**`` is any number of components.
+    """
+    def components(value: str) -> list[str]:
+        return [part for part in value.split("/") if part not in ("", ".")]
+
+    def matches(want: list[str], have: list[str]) -> bool:
+        if not want:
+            return not have
+        if want[0] == "**":
+            return any(matches(want[1:], have[skip:]) for skip in range(len(have) + 1))
+        return bool(have) and fnmatch.fnmatchcase(have[0], want[0]) and matches(want[1:], have[1:])
+
+    return matches(components(pattern), components(path))
 
 
 def _stacks_in(directory: Path) -> list[str]:
@@ -506,7 +526,14 @@ _ESLINT_FLAG_OPTIONS = frozenset({
 })
 
 
-def _eslint_changed_command(script: Any, manager: str) -> tuple[str, list[str]] | None:
+_ESLINT_FLAT_CONFIGS = tuple(
+    f"eslint.config.{suffix}" for suffix in ("js", "mjs", "cjs", "ts", "mts", "cts")
+)
+
+
+def _eslint_changed_command(
+    script: Any, manager: str, ext_adds: bool = False
+) -> tuple[str, list[str]] | None:
     """A lint script as ``(command, extensions)`` that lints only the changed files.
 
     The script's own options are kept (``--max-warnings 0`` and ``--config``
@@ -515,6 +542,11 @@ def _eslint_changed_command(script: Any, manager: str) -> tuple[str, list[str]] 
     ESLint call whose every option is known: a chained second checker or an
     unknown option cannot be narrowed without changing what the script
     enforces, and the whole script is then the check.
+
+    ``ext_adds`` says what ``--ext`` means to the project's ESLint. Under a
+    flat config it names extensions to lint beside the defaults; under an
+    eslintrc config it names the only ones a directory is searched for.
+    Repeated ``--ext`` options add up either way.
     """
     if not isinstance(script, str):
         return None
@@ -525,7 +557,7 @@ def _eslint_changed_command(script: Any, manager: str) -> tuple[str, list[str]] 
     if not tokens or tokens[0] != "eslint" or any(re.search(r"[;&|$`<>]", token) for token in tokens):
         return None
     options: list[str] = []
-    extensions = list(_ESLINT_EXTENSIONS)
+    named: list[str] = []
     index = 1
     while index < len(tokens):
         token = tokens[index]
@@ -543,8 +575,7 @@ def _eslint_changed_command(script: Any, manager: str) -> tuple[str, list[str]] 
             else:
                 options.append(token)
             if name == "--ext":
-                listed = ["." + ext.strip().lstrip(".") for ext in value.split(",") if ext.strip()]
-                extensions = listed or extensions
+                named.extend("." + ext.strip().lstrip(".") for ext in value.split(",") if ext.strip())
         elif token in _ESLINT_FLAG_OPTIONS:
             options.append(token)
         else:
@@ -552,7 +583,8 @@ def _eslint_changed_command(script: Any, manager: str) -> tuple[str, list[str]] 
     command = " ".join(
         [f"{_NODE_EXEC[manager]} eslint", *([shlex.join(options)] if options else []), FILES_PLACEHOLDER]
     )
-    return command, extensions
+    defaults = list(_ESLINT_EXTENSIONS) if ext_adds or not named else []
+    return command, list(dict.fromkeys([*defaults, *named]))
 
 
 def _detect_node(root: Path) -> dict[str, Any]:
@@ -570,7 +602,15 @@ def _detect_node(root: Path) -> dict[str, Any]:
         lint = _check("lint", _node_script_command(manager, "lint"), True)
         # The script lints the whole project, so a file the PR never touched
         # can fail it; ESLint takes the changed files instead.
-        narrowed = _eslint_changed_command(scripts.get("lint"), manager)
+        # Not when the script has a prelint or postlint beside it: the package
+        # manager runs those with the script, and calling ESLint directly
+        # would drop them.
+        narrowed = None
+        if "prelint" not in scripts and "postlint" not in scripts:
+            narrowed = _eslint_changed_command(
+                scripts.get("lint"), manager,
+                ext_adds=_find_upward(root, _ESLINT_FLAT_CONFIGS) is not None,
+            )
         if narrowed is not None:
             lint["changed_command"], lint["extensions"] = narrowed
         checks.append(lint)

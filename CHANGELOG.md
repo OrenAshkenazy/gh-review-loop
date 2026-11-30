@@ -33,7 +33,8 @@ All notable changes to this project will be documented in this file. The format 
   (any file, so an embedded asset or a `testdata` fixture counts; `go.mod`
   or `go.sum` means `./...`), the lint script's own ESLint options on the
   changed files (`eslint --max-warnings 0 {files}`; a script that chains a
-  second tool or carries an unknown option stays whole), and a project's
+  second tool, carries an unknown option or has a `prelint`/`postlint`
+  beside it stays whole), and a project's
   whole suite only when a changed file belongs to that project. Folders the
   default Go build has no files in are dropped (`go list`). A moved file
   changes both its old and its new package, and one timeout covers all of a

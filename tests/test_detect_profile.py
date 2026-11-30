@@ -598,6 +598,34 @@ def test_node_eslint_lint_can_run_on_changed_files(tmp_path):
     assert lint["extensions"] == [".ts", ".tsx"]  # what --ext names
 
 
+def test_node_eslint_flat_config_ext_adds_to_the_default_extensions(tmp_path):
+    # Under a flat config --ext names extra extensions: the script still
+    # lints .js, so a changed .js file must reach the narrowed check too.
+    _package(tmp_path, {"lint": "eslint . --ext .vue --ext svelte,.jsx"})
+    (tmp_path / "eslint.config.mjs").write_text("export default [];\n")
+    lint = detect(tmp_path)["candidate_checks"][0]
+    assert lint["changed_command"] == "npx eslint --ext .vue --ext svelte,.jsx {files}"
+    assert lint["extensions"] == [
+        ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte",
+    ]
+
+
+def test_node_eslint_repeated_ext_options_add_up(tmp_path):
+    _package(tmp_path, {"lint": "eslint . --ext .ts --ext=.tsx"})
+    lint = detect(tmp_path)["candidate_checks"][0]
+    assert lint["extensions"] == [".ts", ".tsx"]
+
+
+@pytest.mark.parametrize("companion", ["prelint", "postlint"])
+def test_node_lint_script_with_a_lifecycle_companion_stays_whole(tmp_path, companion):
+    # npm runs prelint/postlint with `npm run lint`; a direct ESLint call
+    # would pass without them.
+    _package(tmp_path, {"lint": "eslint .", companion: "node scripts/check.js"})
+    lint = detect(tmp_path)["candidate_checks"][0]
+    assert lint["command"] == "npm run lint"
+    assert "changed_command" not in lint and "extensions" not in lint
+
+
 def test_node_eslint_without_options_lints_the_default_extensions(tmp_path):
     _package(tmp_path, {"lint": "eslint src"})
     lint = detect(tmp_path)["candidate_checks"][0]
@@ -774,6 +802,26 @@ def test_crates_the_workspace_does_not_run_keep_their_own_checks(tmp_path):
         "tools/bench/Cargo.toml": "[package]\nname='bench'\n",                 # not listed
     })
     assert discover_projects(tmp_path) == ([".", "crates/experimental", "tools/bench"], 0)
+
+
+def test_workspace_glob_does_not_reach_a_crate_nested_deeper(tmp_path):
+    # `crates/*` is one path component: Cargo does not make the deeper crate
+    # a member, so the workspace's tests never run it.
+    _git_repo(tmp_path, {
+        "Cargo.toml": "[workspace]\nmembers = ['crates/*']\n",
+        "crates/member/Cargo.toml": "[package]\nname='member'\n",
+        "crates/member/tools/independent/Cargo.toml": "[package]\nname='independent'\n\n[workspace]\n",
+    })
+    assert discover_projects(tmp_path) == ([".", "crates/member/tools/independent"], 0)
+
+
+def test_workspace_double_star_glob_reaches_nested_crates(tmp_path):
+    _git_repo(tmp_path, {
+        "Cargo.toml": "[workspace]\nmembers = ['crates/**']\n",
+        "crates/a/Cargo.toml": "[package]\nname='a'\n",
+        "crates/group/b/Cargo.toml": "[package]\nname='b'\n",
+    })
+    assert discover_projects(tmp_path) == (["."], 0)
 
 
 def test_too_many_projects_keeps_the_largest_and_says_so(tmp_path):

@@ -414,6 +414,19 @@ def test_packages_skip_folders_the_go_tool_ignores(tmp_path, no_go_list):
     assert _args(tmp_path) == ["./a"]
 
 
+def test_file_in_an_ignored_folder_reaches_the_package_above_it(tmp_path, no_go_list):
+    # The folder is never a package, but the package above it can embed it
+    # (`//go:embed _assets/data.txt`, `all:` for dot and underscore names).
+    _touch(tmp_path, "main.go", "_assets/data.txt", "pkg/p.go", "pkg/.golden/out.txt",
+           "pkg/_gen/deep/g.go")
+    prof = _profile([
+        {"name": "tests", "command": f"{_RECORD} {{packages}}", "required": True,
+         "scope": "changed"},
+    ])
+    run_profile(prof, tmp_path, ["_assets/data.txt", "pkg/.golden/out.txt", "pkg/_gen/deep/g.go"])
+    assert _args(tmp_path) == [".", "./pkg"]
+
+
 def test_packages_drop_a_folder_whose_go_files_were_all_deleted(tmp_path, no_go_list):
     _touch(tmp_path, "a/x.go")
     prof = _profile([
