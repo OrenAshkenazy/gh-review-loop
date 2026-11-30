@@ -98,7 +98,7 @@ SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "unknown": 4}
 # link to the inline thread's discussion anchor. The inline comments carry no
 # marker. Example item (picture sources elided):
 #   - <picture>…<img … alt="High severity" …></picture> [Title](#discussion_r4208919854) · New
-COPILOT_OVERVIEW_MARKER = "<!-- ccr-overview"
+COPILOT_OVERVIEW_MARKER = review_vendors.COPILOT_OVERVIEW_MARKER
 COPILOT_FINDING_RE = re.compile(
     r'alt="(?P<severity>critical|high|medium|low)\s+severity"[^\n]*?'
     # The title may itself contain brackets (`arr[i]`, `[Authorize]`), so it
@@ -223,7 +223,7 @@ SUMMARY_TALLY_RE = re.compile(r"(?P<count>\d+)[ \t]+(?P<word>[A-Za-z]+)")
 #   r4331815546 nit 1175 src/claude_agent_sdk/_internal/sessions.py
 #   -->
 #   <!-- bhrv:5575f596c666a4d8 -->
-CLAUDE_OVERVIEW_MARKER_RE = re.compile(r"<!--\s*(?:bhrv:|bughunter)")
+CLAUDE_OVERVIEW_MARKER_RE = review_vendors.CLAUDE_OVERVIEW_MARKER_RE
 CLAUDE_OPEN_ITEMS_RE = re.compile(
     r"<!--\s*bughunter:open-items:v\d+\s+count=(?P<count>\d+)(?P<items>.*?)-->", re.DOTALL
 )

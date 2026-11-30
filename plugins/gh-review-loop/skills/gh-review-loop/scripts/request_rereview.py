@@ -915,8 +915,10 @@ def head_already_reviewed(
             continue
         if review.get("state") in ("PENDING", "DISMISSED"):
             continue
-        if review_vendors.review_refusal_kind(review.get("body")):
-            # The reviewer declined: the head was answered, not reviewed.
+        if review_vendors.review_refusal_kind(review.get("body"), vendor):
+            # The reviewer declined: the head was answered, not reviewed. A
+            # body with the vendor's overview marker is a review, as the
+            # fetch reads it.
             continue
         if _review_commit(review) == head:
             return head
@@ -1141,7 +1143,7 @@ def request_state(
     # restored the quota.
     completed_head = any(
         _review_commit(review) == head
-        and not review_vendors.review_refusal_kind(review.get("body"))
+        and not review_vendors.review_refusal_kind(review.get("body"), vendor)
         for review in covering
     )
 

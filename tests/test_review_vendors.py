@@ -151,4 +151,10 @@ def test_a_review_body_is_a_refusal_only_when_it_is_the_notice_itself():
     assert review_vendors.refusal_kind(long_review) == review_vendors.REFUSAL_WITHDRAWN
     assert review_vendors.review_refusal_kind(long_review) is None
     assert review_vendors.review_refusal_kind(None) is None
+    # A short body with the vendor's overview marker is a review, not a notice.
+    marked = "Nothing blocking. The legacy endpoint has been sunset.\n\n<!-- bhrv:87bf3c3ca48109a6 -->"
+    assert review_vendors.review_refusal_kind(marked) == review_vendors.REFUSAL_WITHDRAWN
+    assert review_vendors.review_refusal_kind(marked, review_vendors.CLAUDE) is None
+    assert review_vendors.review_refusal_kind(marked, review_vendors.COPILOT) == review_vendors.REFUSAL_WITHDRAWN
+    assert review_vendors.review_refusal_kind(COPILOT_QUOTA_REFUSAL, review_vendors.COPILOT) == review_vendors.REFUSAL_QUOTA
 
