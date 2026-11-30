@@ -585,58 +585,70 @@ def test_node_browser_test_script_is_not_a_check(tmp_path):
     assert _names(detect(tmp_path)) == ["lint"]
 
 
+def _flat_eslint_package(tmp_path, scripts):
+    _package(tmp_path, scripts)
+    (tmp_path / "eslint.config.mjs").write_text("export default [];\n")
+
+
 def test_node_eslint_lint_can_run_on_changed_files(tmp_path):
     # Only the target changes: --max-warnings 0 is the lint policy, and a
     # warning in a changed file must fail the narrowed check as it fails the script.
-    _package(tmp_path, {"lint": "eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 0"})
+    _flat_eslint_package(tmp_path, {"lint": "eslint . --report-unused-disable-directives --max-warnings 0"})
     (tmp_path / "yarn.lock").write_text("")
     lint = detect(tmp_path)["candidate_checks"][0]
     assert lint["command"] == "yarn run lint"
     assert lint["changed_command"] == (
-        "yarn run eslint --ext ts,tsx --report-unused-disable-directives --max-warnings 0 {files}"
+        "yarn run eslint --report-unused-disable-directives --max-warnings 0 --no-warn-ignored {files}"
     )
-    assert lint["extensions"] == [".ts", ".tsx"]  # what --ext names
 
 
-def test_node_eslint_flat_config_ext_adds_to_the_default_extensions(tmp_path):
-    # Under a flat config --ext names extra extensions: the script still
-    # lints .js, so a changed .js file must reach the narrowed check too.
-    _package(tmp_path, {"lint": "eslint . --ext .vue --ext svelte,.jsx"})
-    (tmp_path / "eslint.config.mjs").write_text("export default [];\n")
+def test_node_eslint_decides_which_changed_files_it_lints(tmp_path):
+    # No extension list: a config that selects **/*.vue must still see a
+    # changed .vue file, and --no-warn-ignored drops the files no config
+    # matches without a warning --max-warnings 0 would fail on.
+    _flat_eslint_package(tmp_path, {"lint": "eslint src --ext .vue --no-warn-ignored"})
     lint = detect(tmp_path)["candidate_checks"][0]
-    assert lint["changed_command"] == "npx eslint --ext .vue --ext svelte,.jsx {files}"
-    assert lint["extensions"] == [
-        ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte",
-    ]
+    assert lint["changed_command"] == "npx eslint --ext .vue --no-warn-ignored {files}"
+    assert "extensions" not in lint
+    changed = build_presets(detect(tmp_path)["candidate_checks"])[1]["checks"][0]
+    assert "extensions" not in changed
 
 
-def test_node_eslint_repeated_ext_options_add_up(tmp_path):
-    _package(tmp_path, {"lint": "eslint . --ext .ts --ext=.tsx"})
+def test_node_eslint_without_a_flat_config_stays_whole(tmp_path):
+    # An eslintrc project: ESLint lints every file it is handed, and which
+    # extensions the script covers depends on its config's overrides.
+    _package(tmp_path, {"lint": "eslint . --ext ts,tsx"})
+    (tmp_path / ".eslintrc.json").write_text("{}")
     lint = detect(tmp_path)["candidate_checks"][0]
-    assert lint["extensions"] == [".ts", ".tsx"]
+    assert lint["command"] == "npm run lint" and "changed_command" not in lint
+
+
+def test_node_workspace_member_reads_the_flat_config_above_it(tmp_path):
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "eslint.config.js").write_text("export default [];\n")
+    member = tmp_path / "packages" / "web"
+    member.mkdir(parents=True)
+    _package(member, {"lint": "eslint ."})
+    lint = detect(member)["candidate_checks"][0]
+    assert lint["changed_command"] == "npx eslint --no-warn-ignored {files}"
 
 
 @pytest.mark.parametrize("companion", ["prelint", "postlint"])
 def test_node_lint_script_with_a_lifecycle_companion_stays_whole(tmp_path, companion):
     # npm runs prelint/postlint with `npm run lint`; a direct ESLint call
     # would pass without them.
-    _package(tmp_path, {"lint": "eslint .", companion: "node scripts/check.js"})
+    _flat_eslint_package(tmp_path, {"lint": "eslint .", companion: "node scripts/check.js"})
     lint = detect(tmp_path)["candidate_checks"][0]
     assert lint["command"] == "npm run lint"
-    assert "changed_command" not in lint and "extensions" not in lint
-
-
-def test_node_eslint_without_options_lints_the_default_extensions(tmp_path):
-    _package(tmp_path, {"lint": "eslint src"})
-    lint = detect(tmp_path)["candidate_checks"][0]
-    assert lint["changed_command"] == "npx eslint {files}"
-    assert ".js" in lint["extensions"] and ".tsx" in lint["extensions"]
+    assert "changed_command" not in lint
 
 
 def test_node_eslint_option_with_equals_is_kept(tmp_path):
-    _package(tmp_path, {"lint": "eslint --max-warnings=0 --config=eslint.ci.js ."})
+    _flat_eslint_package(tmp_path, {"lint": "eslint --max-warnings=0 --config=eslint.ci.js ."})
     lint = detect(tmp_path)["candidate_checks"][0]
-    assert lint["changed_command"] == "npx eslint --max-warnings=0 --config=eslint.ci.js {files}"
+    assert lint["changed_command"] == (
+        "npx eslint --max-warnings=0 --config=eslint.ci.js --no-warn-ignored {files}"
+    )
 
 
 @pytest.mark.parametrize("script", [
@@ -648,9 +660,9 @@ def test_node_eslint_option_with_equals_is_kept(tmp_path):
     "eslint 'unterminated",
 ])
 def test_node_lint_script_that_cannot_be_narrowed_stays_whole(tmp_path, script):
-    _package(tmp_path, {"lint": script})
+    _flat_eslint_package(tmp_path, {"lint": script})
     lint = detect(tmp_path)["candidate_checks"][0]
-    assert lint["command"] == "npm run lint"
+    assert lint["command"] == "npm run lint" and "changed_command" not in lint
     assert "changed_command" not in lint
 
 
@@ -815,6 +827,26 @@ def test_workspace_glob_does_not_reach_a_crate_nested_deeper(tmp_path):
     assert discover_projects(tmp_path) == ([".", "crates/member/tools/independent"], 0)
 
 
+def test_commented_out_workspace_member_keeps_its_own_checks(tmp_path):
+    _git_repo(tmp_path, {
+        "Cargo.toml": (
+            "[workspace]\nmembers = [\n  'crates/active',  # ] not the end\n"
+            '  # "crates/standalone",\n]\n'
+        ),
+        "crates/active/Cargo.toml": "[package]\nname='active'\n",
+        "crates/standalone/Cargo.toml": "[package]\nname='standalone'\n\n[workspace]\n",
+    })
+    assert discover_projects(tmp_path) == ([".", "crates/standalone"], 0)
+
+
+def test_hash_inside_a_workspace_member_string_is_not_a_comment(tmp_path):
+    _git_repo(tmp_path, {
+        "Cargo.toml": "[workspace]\nmembers = ['crates/c#']\n",
+        "crates/c#/Cargo.toml": "[package]\nname='c'\n",
+    })
+    assert discover_projects(tmp_path) == (["."], 0)
+
+
 def test_workspace_double_star_glob_reaches_nested_crates(tmp_path):
     _git_repo(tmp_path, {
         "Cargo.toml": "[workspace]\nmembers = ['crates/**']\n",
@@ -860,15 +892,16 @@ def test_changed_preset_scopes_each_check_to_the_pr(tmp_path):
     ]
 
 
-def test_changed_preset_carries_extensions_and_whole_project_checks(tmp_path):
-    _package(tmp_path, {"test": "vitest run", "lint": "eslint ."})
+def test_changed_preset_carries_changed_files_and_whole_project_checks(tmp_path):
+    _flat_eslint_package(tmp_path, {"test": "vitest run", "lint": "eslint ."})
     changed = build_presets(detect(tmp_path)["candidate_checks"])[1]
-    assert changed["label"] == "Changed code only — npm test + npx eslint <changed files>"
+    assert changed["label"] == (
+        "Changed code only — npm test + npx eslint --no-warn-ignored <changed files>"
+    )
     tests, lint = changed["checks"]
     # No placeholder: the whole suite runs, but only when the project changed.
     assert tests == {"name": "tests", "command": "npm test", "required": True, "scope": "changed"}
-    assert lint["command"] == "npx eslint {files}" and lint["scope"] == "changed"
-    assert ".ts" in lint["extensions"]
+    assert lint["command"] == "npx eslint --no-warn-ignored {files}" and lint["scope"] == "changed"
 
 
 def test_changed_preset_offered_when_checks_span_directories():
