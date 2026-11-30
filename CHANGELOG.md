@@ -32,7 +32,10 @@ All notable changes to this project will be documented in this file. The format 
   refusal, and, for a reviewer asked by review request, reviews of a commit
   other than the head. Printed as a `[loop] wait:` block, in JSON as
   `wait.unread`, and kept for `--wait-heartbeat`. A quiet timeout prints
-  what it printed before.
+  what it printed before. Codex's sticky "Codex Review Summary" comment is
+  listed by what its machine-readable line says (`Codex review state:
+  completed on <sha> (the head), no findings`; JSON `codex_state`): a review
+  Codex starts on its own and finds nothing in leaves only that comment.
 
 - **Verification profiles cover every project in the repository.** Detection
   used to look for one stack marker at the root, or for folders named

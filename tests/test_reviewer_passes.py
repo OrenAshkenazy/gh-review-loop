@@ -567,6 +567,23 @@ class TestUnreadReviewerPosts:
         payload = _wait_payload([_comment(BOT, "2026-11-06T10:03:00Z", body)])
         assert unread_reviewer_posts(payload, BOT, AFTER)[0]["excerpt"] == "## Summary No actionable comments."
 
+    def test_codex_state_comment_is_said_in_words(self):
+        head = "c" * 40
+        body = (
+            '<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 '
+            '{"code_review":{"commit_sha":"%s","has_any_findings":false,'
+            '"has_unresolved_findings":false,"status":"completed"},'
+            '"security_review":{"commit_sha":null,"status":null}} -->\n'
+            "<details><summary><strong>Codex Review Summary</strong>: ✅ Completed</summary></details>"
+        ) % head
+        payload = _wait_payload([_comment(CODEX, "2026-11-06T10:03:00Z", body)], head=head)
+        post = unread_reviewer_posts(payload, CODEX, AFTER)[0]
+        assert post["excerpt"] == "Codex review state: completed on ccccccc (the head), no findings"
+        assert post["codex_state"] == {
+            "status": "completed", "commit": head, "has_findings": False,
+            "has_unresolved_findings": False,
+        }
+
     def test_a_review_of_an_older_commit_is_listed_for_a_head_anchored_vendor(self):
         reviews = [
             {"author": {"login": COPILOT}, "state": "COMMENTED", "submittedAt": "2026-11-06T10:03:00Z",
@@ -673,3 +690,46 @@ class TestTimedOutWaitNamesUnreadPosts:
         )
         assert fgt.main() == 0
         assert "did post after the request" in capsys.readouterr().out
+
+
+class TestCodexReviewState:
+    def _body(self, **review):
+        fields = {"commit_sha": "a" * 40, "status": "completed",
+                  "has_any_findings": None, "has_unresolved_findings": None, **review}
+        return f"<!-- codex-review-state:v1 {json.dumps({'code_review': fields})} -->\nsummary"
+
+    def test_reads_the_code_review(self):
+        state = fgt.review_vendors.codex_review_state(
+            self._body(has_any_findings=True, has_unresolved_findings=False)
+        )
+        assert state == {"status": "completed", "commit": "a" * 40,
+                         "has_findings": True, "has_unresolved_findings": False}
+
+    def test_a_running_review_has_no_verdict_yet(self):
+        state = fgt.review_vendors.codex_review_state(self._body(status="Running", commit_sha=None))
+        assert state == {"status": "running", "commit": "",
+                         "has_findings": None, "has_unresolved_findings": None}
+
+    @pytest.mark.parametrize("body", [
+        None, 3, "", "no marker here", "<!-- codex-review-state:v1 {not json} -->",
+        '<!-- codex-review-state:v1 {"code_review": null} -->',
+        '<!-- codex-review-state:v1 {"code_review": {"status": null}} -->',
+        '<!-- codex-review-state:v1 [1, 2] -->',
+    ])
+    def test_unreadable_is_none(self, body):
+        assert fgt.review_vendors.codex_review_state(body) is None
+
+    @pytest.mark.parametrize("state, head, sentence", [
+        ({"status": "running", "commit": "b" * 40}, "c" * 40,
+         "Codex review state: running on bbbbbbb (not the head)"),
+        ({"status": "completed", "commit": "", "has_findings": False}, "c" * 40,
+         "Codex review state: completed, no findings"),
+        ({"status": "completed", "commit": "c" * 40, "has_findings": True,
+          "has_unresolved_findings": True}, "c" * 40,
+         "Codex review state: completed on ccccccc (the head), findings posted, some unresolved"),
+        ({"status": "completed", "commit": "c" * 40, "has_findings": True,
+          "has_unresolved_findings": False}, "",
+         "Codex review state: completed on ccccccc, findings posted, none unresolved"),
+    ])
+    def test_sentence(self, state, head, sentence):
+        assert fgt._codex_state_sentence(state, head) == sentence

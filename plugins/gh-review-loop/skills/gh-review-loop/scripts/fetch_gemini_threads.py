@@ -1425,6 +1425,21 @@ UNREAD_POSTS_MAX = 3
 UNREAD_EXCERPT_CHARS = 140
 
 
+def _codex_state_sentence(state: dict[str, Any], head: str) -> str:
+    """Codex's review-state line in words, for the unread-posts block."""
+    commit = state.get("commit") or ""
+    where = ""
+    if commit:
+        where = f" on {commit[:7]}"
+        if head:
+            where += " (the head)" if commit == head else " (not the head)"
+    findings = {True: "findings posted", False: "no findings"}.get(state.get("has_findings"))
+    if findings and state.get("has_findings") and state.get("has_unresolved_findings") is not None:
+        findings += ", " + ("some unresolved" if state["has_unresolved_findings"] else "none unresolved")
+    sentence = f"Codex review state: {state.get('status') or 'unknown'}{where}"
+    return f"{sentence}, {findings}" if findings else sentence
+
+
 def unread_reviewer_posts(
     pull_request: dict[str, Any] | None,
     author: str,
@@ -1468,6 +1483,7 @@ def unread_reviewer_posts(
         str(comment.get("id") or "").partition("@")[0]
         for comment in summary_review_comments(pull_request, author)
     }
+    head = pull_request.get("headRefOid") or ""
     posts: list[dict[str, Any]] = []
     for comment in (pull_request.get("comments") or {}).get("nodes") or []:
         if not isinstance(comment, dict) or not from_reviewer((comment.get("author") or {}).get("login")):
@@ -1479,14 +1495,20 @@ def unread_reviewer_posts(
             continue
         if review_vendors.refusal_kind(comment.get("body")) is not None:
             continue
-        posts.append({
+        post = {
             "kind": "comment",
             "at": posted_at,
             "url": comment.get("url"),
             "excerpt": excerpt(comment.get("body")),
-        })
+        }
+        # Codex's sticky summary is markup around one machine-readable line:
+        # say what that line says instead of quoting the markup.
+        codex_state = review_vendors.codex_review_state(comment.get("body"))
+        if codex_state is not None:
+            post["codex_state"] = codex_state
+            post["excerpt"] = _codex_state_sentence(codex_state, head)
+        posts.append(post)
     if reviewer_resolver.trigger_kind_for(author) == "review_request":
-        head = pull_request.get("headRefOid") or ""
         for review in (pull_request.get("reviews") or {}).get("nodes") or []:
             if not isinstance(review, dict) or not from_reviewer((review.get("author") or {}).get("login")):
                 continue

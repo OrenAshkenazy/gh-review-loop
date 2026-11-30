@@ -116,5 +116,5 @@ The script emits `warning: ... hit page limit ...` to stderr if any GraphQL page
 #   timed out — never invent feedback. A `[loop] wait:` block (JSON:
 #   wait.unread) lists reviewer posts the loop could not read as a review.
 #   Open each first: one that is its verdict on this head is the answer
-#   (--gemini-confirmed, URL in --outcome-reason; tell the user the format
-#   went unread). Otherwise record unconfirmed.
+#   (--gemini-confirmed, URL in --outcome-reason; say the format went
+#   unread). Otherwise record unconfirmed.
