@@ -22,9 +22,10 @@ All notable changes to this project will be documented in this file. The format 
   `loopStatus.lateFindings` (`null` when the two heads could not be
   compared), and a run that stops at the cap with a last pass made only of
   late findings adds a `Cap note:` line to the terminal receipt. Information
-  for the cap decision: never a stop, and the cap is unchanged. A new
-  finding with no line on the head (from a review body or a summary, or on
-  a deleted line) counts as neither late nor fix-induced.
+  for the cap decision: never a stop, and the cap is unchanged. "Did not
+  change" is measured from the run's first fetched head, so a finding on a
+  line an earlier cycle changed is not late; neither is one with no line on
+  the head (from a review body or a summary, or on a deleted line).
 - **A timed-out wait names what the reviewer did post.** A wait ends on a
   review, a thread comment or a review summary; a reviewer answer in any
   other shape used to look like no answer and burn the whole timeout. On

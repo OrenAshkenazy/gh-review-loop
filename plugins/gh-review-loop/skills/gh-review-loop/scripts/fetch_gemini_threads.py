@@ -5002,15 +5002,32 @@ def track_head_and_fix_induced(
         and cycle > _safe_int(tracked.get("last_head_cycle"))
     )
     ranges = None
+    root = None
     if isinstance(prev_head, str) and isinstance(head, str):
-        ranges = changed_line_ranges(
-            prev_head, head, cwd=repo_root_for_history(pull_request, cwd=cwd)
-        )
+        root = repo_root_for_history(pull_request, cwd=cwd)
+        ranges = changed_line_ranges(prev_head, head, cwd=root)
     induced = (
         fix_induced_findings(threads, new_fingerprints=new_fingerprints, ranges=ranges)
         if ranges
         else set()
     )
+    # Fix-induced asks about the last push only. "The loop never touched this
+    # line" needs every push of the run: a finding on a line an EARLIER cycle
+    # changed is not on the original diff either, even when the last push
+    # left it alone (Codex, PR #133). The run's first head is that base. A
+    # run in flight from before this was stored starts from the previous head.
+    first_head = tracked.get("first_head_oid")
+    if not isinstance(first_head, str) or not first_head:
+        first_head = prev_head if isinstance(prev_head, str) and prev_head else head
+    earlier: set[str] = set()
+    run_compared = ranges is not None
+    if ranges is not None and first_head != prev_head:
+        run_ranges = changed_line_ranges(first_head, head, cwd=root)
+        run_compared = run_ranges is not None
+        if run_ranges:
+            earlier = fix_induced_findings(
+                threads, new_fingerprints=new_fingerprints, ranges=run_ranges
+            ) - induced
 
     def mutate(state: dict[str, Any]) -> None:
         entry = state.get(key)
@@ -5025,6 +5042,8 @@ def track_head_and_fix_induced(
         if isinstance(head, str) and head:
             run["last_head_oid"] = head
             run["last_head_cycle"] = cycle
+        if isinstance(first_head, str) and first_head:
+            run.setdefault("first_head_oid", first_head)
         entry["run"] = run
         state[key] = entry
 
@@ -5036,6 +5055,10 @@ def track_head_and_fix_induced(
         "head_unchanged": head_unchanged,
         # New findings with no head-side line to compare: neither kind.
         "unplaced": len(unplaced_findings(threads, new_fingerprints=new_fingerprints)),
+        # New findings on lines an earlier push of this run changed, and
+        # whether the whole run's changes could be read at all.
+        "earlier_changes": len(earlier),
+        "run_compared": run_compared,
     }
 
 
@@ -5049,20 +5072,27 @@ def late_findings(churn: dict[str, Any], session_cycle: Any) -> int | None:
     finding is then neither late nor fix-induced, and saying either would
     be a guess. For the same reason a new finding with no head-side line
     (``unplaced``) counts toward neither, except when the commit itself did
-    not change: then nothing the loop wrote is in it at all.
+    not change: then nothing the loop wrote is in it at all. "Did not
+    change" means since the run's first head, not since the last push: a
+    finding on a line an earlier cycle changed (``earlier_changes``) is not
+    late, and when that longer diff cannot be read the answer is None.
     """
     new = _safe_int(churn.get("new_findings"))
     if _safe_int(session_cycle) < 2 or not new:
         return 0
     if churn.get("head_unchanged"):
         return new
-    if not churn.get("compared"):
+    if not churn.get("compared") or not churn.get("run_compared", True):
         return None
     induced = churn.get("fix_induced")
     induced_n = len(induced) if isinstance(induced, (set, list)) else 0
-    # A finding with no comparable anchor is not counted as late: only the
-    # ones that provably sit off the changed lines are.
-    return max(0, new - induced_n - _safe_int(churn.get("unplaced")))
+    # Only findings that provably sit off every line the run changed are
+    # late: not the ones with no comparable anchor, and not the ones on a
+    # line an earlier cycle's push changed.
+    return max(
+        0,
+        new - induced_n - _safe_int(churn.get("unplaced")) - _safe_int(churn.get("earlier_changes")),
+    )
 
 
 def record_pass(

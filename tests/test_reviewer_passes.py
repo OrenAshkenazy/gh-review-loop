@@ -39,10 +39,13 @@ PR = PullRequest(owner="acme", repo="widget", number=7)
 AFTER = "2026-11-06T10:00:00Z"
 
 
-def _churn(new=0, induced=(), *, compared=False, head_unchanged=False, unplaced=0):
+def _churn(new=0, induced=(), *, compared=False, head_unchanged=False, unplaced=0,
+           earlier=0, run_compared=None):
     return {
         "fix_induced": set(induced), "new_findings": new,
         "compared": compared, "head_unchanged": head_unchanged, "unplaced": unplaced,
+        "earlier_changes": earlier,
+        "run_compared": compared if run_compared is None else run_compared,
     }
 
 
@@ -116,6 +119,87 @@ class TestHeadUnchanged:
         _set_cycle(2)
         moved = fgt.track_head_and_fix_induced(PR, {"headRefOid": "b" * 40}, [], new_fingerprints={"x"})
         assert moved["head_unchanged"] is False
+
+
+class TestEarlierLoopChanges:
+    """Cycle 3+: the last push is not all the loop wrote (Codex, PR #133)."""
+
+    def _t(self, tid, line, body):
+        return {"id": tid, "path": "src/x.py", "line": line,
+                "comments": [{"author": {"login": BOT}, "body": body}]}
+
+    def _third_cycle(self, monkeypatch, tmp_path, diffs):
+        monkeypatch.setenv("GGRL_STATE_DIR", str(tmp_path))
+        monkeypatch.setattr(fgt, "repo_root_for_history", lambda pull_request, cwd=None: Path("/repo"))
+        calls = []
+
+        def fake_ranges(prev, head, *, cwd):
+            calls.append((prev[0], head[0]))
+            return diffs.get((prev[0], head[0]))
+
+        monkeypatch.setattr(fgt, "changed_line_ranges", fake_ranges)
+        _set_cycle(1)
+        fgt.track_head_and_fix_induced(PR, {"headRefOid": "a" * 40}, [], new_fingerprints=set())
+        _set_cycle(2)
+        fgt.track_head_and_fix_induced(PR, {"headRefOid": "b" * 40}, [], new_fingerprints=set())
+        _set_cycle(3)
+        on_first_fix = self._t("t1", 10, "about the first fix")
+        untouched = self._t("t2", 99, "about the original diff")
+        new = {fgt.finding_fingerprint(on_first_fix), fgt.finding_fingerprint(untouched)}
+        churn = fgt.track_head_and_fix_induced(
+            PR, {"headRefOid": "c" * 40}, [on_first_fix, untouched], new_fingerprints=new,
+        )
+        return churn, calls
+
+    def test_a_finding_on_an_earlier_cycles_fix_is_not_late(self, tmp_path, monkeypatch):
+        churn, calls = self._third_cycle(monkeypatch, tmp_path, {
+            ("a", "b"): {"src/x.py": [(10, 10)]},
+            ("b", "c"): {"src/x.py": [(20, 20)]},
+            ("a", "c"): {"src/x.py": [(10, 10), (20, 20)]},
+        })
+        assert ("a", "c") in calls
+        assert churn["fix_induced"] == set() and churn["earlier_changes"] == 1
+        assert churn["run_compared"] is True
+        assert late_findings(churn, 3) == 1
+        assert read_run_tracking(PR)["first_head_oid"] == "a" * 40
+
+    def test_an_unreadable_run_diff_makes_late_unknown(self, tmp_path, monkeypatch):
+        churn, _ = self._third_cycle(monkeypatch, tmp_path, {
+            ("a", "b"): {"src/x.py": [(10, 10)]},
+            ("b", "c"): {"src/x.py": [(20, 20)]},
+        })
+        assert churn["compared"] is True and churn["run_compared"] is False
+        assert late_findings(churn, 3) is None
+
+    def test_the_second_cycle_needs_no_second_diff(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("GGRL_STATE_DIR", str(tmp_path))
+        monkeypatch.setattr(fgt, "repo_root_for_history", lambda pull_request, cwd=None: Path("/repo"))
+        calls = []
+        monkeypatch.setattr(
+            fgt, "changed_line_ranges",
+            lambda prev, head, *, cwd: calls.append((prev[0], head[0])) or {"src/x.py": [(10, 10)]},
+        )
+        _set_cycle(1)
+        fgt.track_head_and_fix_induced(PR, {"headRefOid": "a" * 40}, [], new_fingerprints=set())
+        _set_cycle(2)
+        churn = fgt.track_head_and_fix_induced(PR, {"headRefOid": "b" * 40}, [], new_fingerprints=set())
+        assert calls == [("a", "b")]
+        assert churn["run_compared"] is True and churn["earlier_changes"] == 0
+
+    def test_a_run_in_flight_starts_from_the_previous_head(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("GGRL_STATE_DIR", str(tmp_path))
+        loop_state.mutate_sticky_state(lambda state: state.update(
+            {"acme/widget#7": {"run": {"session_cycle": 3, "last_head_oid": "b" * 40,
+                                       "last_head_cycle": 2}}}
+        ))
+        monkeypatch.setattr(fgt, "repo_root_for_history", lambda pull_request, cwd=None: Path("/repo"))
+        monkeypatch.setattr(fgt, "changed_line_ranges", lambda prev, head, *, cwd: {})
+        fgt.track_head_and_fix_induced(PR, {"headRefOid": "c" * 40}, [], new_fingerprints=set())
+        assert read_run_tracking(PR)["first_head_oid"] == "b" * 40
+
+    def test_late_subtracts_earlier_changes(self):
+        assert late_findings(_churn(3, {"a"}, compared=True, earlier=1), 3) == 1
+        assert late_findings(_churn(3, compared=True, run_compared=False), 3) is None
 
 
 class TestUnplacedFindings:
