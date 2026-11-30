@@ -1296,15 +1296,26 @@ def print_reviewer_refusal(
     if quota:
         # Recoverable: the cap lifts the moment the user pays for it, so the
         # decision is theirs and it has to be asked now — not after a timeout.
+        if reviewer_resolver.trigger_kind_for(author) == "review_request":
+            # The refusal is the head's standing review: it stays the answer
+            # to every wait until a new request is open, so the retry is a
+            # fresh request, not the same wait.
+            retry = (
+                "once the user confirms, request a fresh review with request_rereview.py "
+                "and wait with --wait --after its created_at."
+            )
+            closing = "Do not wait, and do not request the review again before the user confirms."
+        else:
+            retry = "once the user confirms, re-run this same wait command."
+            closing = "Do not wait, do not re-ping, and do not burn a cycle re-requesting the review."
         lines.extend(
             [
                 "The cap is a billing limit, not a verdict — ask the user NOW how to proceed:",
                 "  1. Stop the loop — record with: --record-run --outcome human "
                 "--outcome-reason 'reviewer quota exhausted' --gemini-unconfirmed",
                 f"  2. Upgrade the {reviewer_resolver.display_name_for(author) or author} "
-                "account or add credits, then retry — "
-                "once the user confirms, re-run this same wait command.",
-                "Do not wait, do not re-ping, and do not burn a cycle re-requesting the review.",
+                f"account or add credits, then retry — {retry}",
+                closing,
             ]
         )
     else:
@@ -1602,26 +1613,33 @@ def _graded_item_findings(text: str) -> list[tuple[int, int, dict[str, Any]]]:
 def summary_verdict_tally(text: str) -> int | None:
     """The number of findings a summary's verdict line counts; None without one.
 
-    The ``**Verdict:**`` line when it carries the count, else the first line
-    that counts findings per grade on its own ("**0 Critical, 1 Warning, 2
+    The ``**Verdict:**`` line when it carries the count, else the lines that
+    count findings per grade on their own ("**0 Critical, 1 Warning, 2
     Suggestions** — Comment"): a review skill is free to drop the label.
+    Unlabelled lines that disagree ("Previous run: 0 Critical, 0 Warnings",
+    then "Current run: 0 Critical, 1 Warning") cannot be told apart, so the
+    largest count stands: a tally read too high leaves the summary for the
+    agent to read, one read too low reports a review with findings as clean.
     """
-    labelled = [
-        re.sub(r"[*_`]+", "", verdict.group("text"))
-        for verdict in SUMMARY_VERDICT_LINE_RE.finditer(text)
-    ]
-    for line in [*labelled, *_summary_tally_lines(text)]:
-        total, counted = 0, False
+    def counted(line: str) -> int | None:
+        total, seen = 0, False
         for match in SUMMARY_TALLY_RE.finditer(line):
             word = match.group("word").lower()
             if word not in SEVERITY_WORDS and word.endswith("s"):
                 word = word[:-1]
             if word in SEVERITY_WORDS:
                 total += int(match.group("count"))
-                counted = True
-        if counted:
+                seen = True
+        return total if seen else None
+
+    for verdict in SUMMARY_VERDICT_LINE_RE.finditer(text):
+        total = counted(re.sub(r"[*_`]+", "", verdict.group("text")))
+        if total is not None:
             return total
-    return None
+    totals = [
+        total for total in map(counted, _summary_tally_lines(text)) if total is not None
+    ]
+    return max(totals, default=None)
 
 
 def parse_summary_comment(body: Any) -> dict[str, Any] | None:
@@ -1855,10 +1873,10 @@ def summary_comment_overview(
         # tally here. The threads it opened in this review round are those
         # findings; with all of them on the PR the count is accounted for,
         # and the clean gate reads their live state like any thread's.
-        inline_ids = _inline_round_discussion_ids(pull_request, author, comment)
-        if len(parsed["findings"]) + len(inline_ids) >= declared:
+        inline = _inline_round_threads(pull_request, author, comment)
+        if _distinct_finding_count(parsed["findings"], inline) >= declared:
             open_findings, complete = declared, True
-            finding_ids.extend(inline_ids)
+            finding_ids.extend(discussion_id for discussion_id, _path, _line in inline)
     return {
         "assessment": parsed["assessment"],
         "approving": parsed["approving"],
@@ -1874,10 +1892,34 @@ def summary_comment_overview(
     }
 
 
-def _inline_round_discussion_ids(
+def _distinct_finding_count(
+    findings: list[dict[str, Any]], inline: list[tuple[str, str | None, int | None]]
+) -> int:
+    """The fewest distinct findings a summary's list and its round's threads can hold.
+
+    A job can post a finding on its line and list it in the summary too; one
+    issue counted twice would cover for a finding that was never fetched. A
+    listed finding and a thread on the same path and line are one finding (a
+    listed finding with no line matches any thread on its path). A listed
+    finding with no location could be any remaining thread, so it adds to
+    the count only past the threads it could repeat.
+    """
+    located = [f for f in findings if f.get("path") not in (None, "(review comment)")]
+    unlocated = len(findings) - len(located)
+    free = [
+        (path, line) for _id, path, line in inline
+        if not any(
+            f["path"] == path and (f.get("line") is None or line is None or f["line"] == line)
+            for f in located
+        )
+    ]
+    return len(located) + max(len(free), unlocated)
+
+
+def _inline_round_threads(
     pull_request: dict[str, Any], author: str, summary: dict[str, Any]
-) -> list[str]:
-    """Discussion ids of the threads ``author`` opened in the review round ``summary`` closes.
+) -> list[tuple[str, str | None, int | None]]:
+    """``(discussion id, path, line)`` of the threads ``author`` opened in the review round ``summary`` closes.
 
     The round ends at the summary (the job posts its inline comments first and
     its summary last) and starts at the later of the author's previous summary
@@ -1899,7 +1941,7 @@ def _inline_round_discussion_ids(
     opened_at = max(previous, arrived if arrived <= closed_at else "")
     if summary.get("rewritten") and not opened_at:
         return []
-    ids: list[str] = []
+    threads: list[tuple[str, str | None, int | None]] = []
     for thread in (pull_request.get("reviewThreads") or {}).get("nodes") or []:
         if not isinstance(thread, dict):
             continue
@@ -1911,8 +1953,19 @@ def _inline_round_discussion_ids(
             continue
         match = DISCUSSION_ANCHOR_RE.search(first.get("url") or "")
         if match:
-            ids.append(match.group(1))
-    return ids
+            path = thread.get("path") or first.get("path")
+            line = next(
+                (
+                    value for value in (
+                        thread.get("line"), first.get("line"),
+                        thread.get("originalLine"), first.get("originalLine"),
+                    )
+                    if isinstance(value, int)
+                ),
+                None,
+            )
+            threads.append((match.group(1), path, line))
+    return threads
 
 
 _PROVENANCE_UNSET = object()

@@ -3660,6 +3660,29 @@ class TestWaitStopsOnRefusal:
         assert "Stop the loop" in out
         assert "add credits" in out
         assert "Do not wait" in out
+        assert "re-run this same wait command" in out
+
+    def test_quota_stop_block_sends_a_review_request_vendor_to_a_fresh_request(self, capsys):
+        """Copilot's refusal is the head's review: the same wait reads it
+        again, so the retry is a new request and a wait on that."""
+        fgt.print_reviewer_refusal(
+            {
+                "kind": fgt.REFUSAL_QUOTA,
+                "reason": "Copilot was unable to review this pull request.",
+                "url": "https://github.com/o/r/pull/5#pullrequestreview-9",
+                "source": "review",
+            },
+            author="copilot-pull-request-reviewer",
+            json_output=False,
+            color_enabled=False,
+        )
+
+        out = capsys.readouterr().out
+        assert "ask the user NOW" in out
+        assert "request_rereview.py" in out
+        assert "--wait --after" in out
+        assert "re-run this same wait command" not in out
+        assert "before the user confirms" in out
 
     def test_withdrawn_stop_block_offers_no_retry(self, capsys):
         fgt.print_reviewer_refusal(
