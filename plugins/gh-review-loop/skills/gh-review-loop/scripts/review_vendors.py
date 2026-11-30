@@ -342,9 +342,34 @@ def refusal_kind(body: str | None) -> str | None:
 REVIEW_REFUSAL_MAX_CHARS = 400
 
 
-def review_refusal_kind(body: str | None) -> str | None:
-    """``refusal_kind`` for a submitted review's body: only when the body is the notice itself."""
+# What marks a review body as the reviewer's own overview: Copilot opens its
+# overview with this comment, and Claude's hosted service ends every review
+# body with its review id (``<!-- bhrv:5575f596c666a4d8 -->``) or an
+# open-items block (``<!-- bughunter:open-items:v1 ... -->``).
+COPILOT_OVERVIEW_MARKER = "<!-- ccr-overview"
+CLAUDE_OVERVIEW_MARKER_RE = re.compile(r"<!--\s*(?:bhrv:|bughunter)")
+
+
+def is_review_overview(body: str | None, vendor: ReviewVendor | None) -> bool:
+    """True when ``body`` carries ``vendor``'s overview marker: a review that reviewed."""
+    if not isinstance(body, str):
+        return False
+    if vendor is CLAUDE:
+        return bool(CLAUDE_OVERVIEW_MARKER_RE.search(body))
+    if vendor is COPILOT:
+        return COPILOT_OVERVIEW_MARKER in body
+    return False
+
+
+def review_refusal_kind(body: str | None, vendor: ReviewVendor | None = None) -> str | None:
+    """``refusal_kind`` for a submitted review's body: only when the body is the notice itself.
+
+    A body carrying ``vendor``'s overview marker is a review, however short
+    and whatever its prose mentions ("the legacy endpoint has been sunset").
+    """
     if not isinstance(body, str) or len(body.strip()) > REVIEW_REFUSAL_MAX_CHARS:
+        return None
+    if is_review_overview(body, vendor):
         return None
     return refusal_kind(body)
 

@@ -1082,6 +1082,34 @@ def test_a_refusing_head_review_is_not_an_already_reviewed_head_for_comment_vend
     ) == "d7efa49000"
 
 
+def test_a_short_claude_overview_that_mentions_a_sunset_stands_for_the_head(monkeypatch):
+    """The fetch reads this body as a review of the head; the requester must
+    too, or the comment path pings for a head that is already reviewed."""
+    body = "Nothing blocking. The legacy endpoint has been sunset.\n\n<!-- bhrv:87bf3c3ca48109a6 -->"
+    assert review_vendors.review_refusal_kind(body) == review_vendors.REFUSAL_WITHDRAWN
+    review = {"user": {"login": "claude[bot]"}, "state": "COMMENTED",
+              "submitted_at": "2026-10-07T16:30:40Z", "commit_id": "d7efa49000", "body": body}
+    monkeypatch.setattr(request_rereview, "_all_reviews", lambda *a, **k: [review])
+    assert request_rereview.head_already_reviewed(
+        "acme/widget", 159, review_vendors.CLAUDE, head="d7efa49000"
+    ) == "d7efa49000"
+
+
+def test_a_short_copilot_overview_that_mentions_a_sunset_stands_for_the_head():
+    reviews = _rest_reviews([OLD_REVIEW, (COPILOT_LOGIN, "COMMENTED", "2026-10-07T16:30:40Z", "d7efa49000")])
+    reviews[-1]["body"] = "<!-- ccr-overview -->\n## Looks good\nThe legacy endpoint has been sunset."
+    state = request_rereview.request_state(
+        "acme/widget", 159, review_vendors.COPILOT,
+        runner=_state_runner(
+            _gql_pr("d7efa49000"), review_pages=[reviews],
+            events=[("agent", "2026-10-07T15:40:00Z"), ("agent", "2026-10-07T16:30:00Z")],
+        ),
+        now=_at("2026-10-07T18:00:00Z"),
+    )
+
+    assert state["state"] == "COMPLETED_HEAD"
+
+
 class TestRequestState:
     def test_a_withdrawn_request_does_not_claim_the_replacements_review(self):
         """Stale A withdrawn, replacement B posted, review in B's second: the
