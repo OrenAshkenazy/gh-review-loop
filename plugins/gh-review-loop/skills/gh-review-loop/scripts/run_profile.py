@@ -245,7 +245,12 @@ def _go_buildable_dirs(cwd: Path, directories: list[str], timeout: float) -> set
     timeout): the caller then keeps every directory.
     """
     # CgoFiles: a package whose files all import "C" has no GoFiles.
-    template = "{{if or .GoFiles .CgoFiles .TestGoFiles .XTestGoFiles}}{{.Dir}}{{end}}"
+    # InvalidGoFiles: a file the go tool cannot place (a malformed build
+    # constraint) is in none of the other lists, and its package must stay so
+    # the check fails on it. Only IgnoredGoFiles means "not in this build".
+    template = (
+        "{{if or .GoFiles .CgoFiles .TestGoFiles .XTestGoFiles .InvalidGoFiles}}{{.Dir}}{{end}}"
+    )
     try:
         proc = subprocess.run(  # noqa: S603,S607 - fixed argv, no shell
             ["go", "list", "-e", "-f", template, *directories],

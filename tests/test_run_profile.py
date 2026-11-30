@@ -772,6 +772,9 @@ def test_buildable_folders_include_cgo_only_packages(tmp_path, monkeypatch):
     assert dirs == {(tmp_path / "a").resolve()}
     template = seen["argv"][seen["argv"].index("-f") + 1]
     assert ".CgoFiles" in template and ".GoFiles" in template and ".TestGoFiles" in template
+    # A file with a malformed build constraint is in InvalidGoFiles alone:
+    # its package stays, so the check fails on it instead of skipping it.
+    assert ".InvalidGoFiles" in template and ".IgnoredGoFiles" not in template
 
 
 def test_a_changed_module_file_reaches_every_package(tmp_path, no_go_list):
