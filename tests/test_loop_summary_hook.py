@@ -12,7 +12,8 @@ import time
 
 from fetch_gemini_threads import save_sticky_state
 from loop_state import SENTINEL_TTL_SECONDS, sentinel_path, touch_sentinel
-from loop_summary_hook import build_hook_output, main as summary_hook_main
+import loop_summary_hook
+from loop_summary_hook import backstop_args, build_hook_output, main as summary_hook_main
 from loop_summary_hook import select_backstop_pr
 
 
@@ -94,3 +95,49 @@ class TestBuildHookOutput:
         out = build_hook_output("[loop] Summary\nx: 1")
         assert "\n" not in out.rstrip("\n")  # newlines only inside the JSON string
         json.loads(out)  # does not raise
+
+
+class TestBackstopIsReadOnly:
+    """A Stop hook runs with no agent in the loop. Whatever the fetch does by
+    default, the hook's run must only read the PR."""
+
+    def test_backstop_args_turn_off_every_write_and_the_judge(self):
+        args = backstop_args("https://github.com/o/r/pull/7")
+        assert args[:2] == ["--pr", "https://github.com/o/r/pull/7"]
+        assert "--cycle-summary" in args and "--auto-snapshot" in args
+        assert "--no-resolve-outdated" in args
+        assert "--no-resolve-addressed-by-reply" in args
+        assert args[args.index("--judge-mode") + 1] == "off"
+        # Nothing that asks for a write.
+        for flag in ("--record-run", "--sticky-receipt", "--post-receipt", "--resolve-outdated"):
+            assert flag not in args
+
+    def test_the_hook_runs_the_fetch_with_exactly_those_args(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.setenv("GGRL_STATE_DIR", str(tmp_path))
+        save_sticky_state({
+            "o/r#7": {"run": {
+                "started_at": "2026-06-06T10:00:00Z",
+                "update_seq": 2, "last_summary_seq": 1,
+            }},
+        })
+        touch_sentinel()
+        monkeypatch.setattr("sys.stdin", io.StringIO("{}"))
+        monkeypatch.setattr(loop_summary_hook, "resolve_current_repo", lambda: "o/r")
+        calls: list = []
+
+        class _Done:
+            stdout = "[loop] Summary (auto): open 0\n"
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            return _Done()
+
+        monkeypatch.setattr(loop_summary_hook.subprocess, "run", fake_run)
+
+        assert summary_hook_main() == 0
+
+        assert len(calls) == 1
+        cmd = calls[0]
+        assert cmd[1].endswith("fetch_gemini_threads.py")
+        assert cmd[2:] == backstop_args("https://github.com/o/r/pull/7")
+        assert json.loads(capsys.readouterr().out) == {"systemMessage": "[loop] Summary (auto): open 0"}

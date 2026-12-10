@@ -140,6 +140,16 @@ All notable changes to this project will be documented in this file. The format 
 
 ### Fixed
 
+- **The Stop hook no longer resolves review threads.** The hook that prints
+  a missed cycle summary ran the fetch with its defaults, and the fetch
+  resolves outdated and addressed-by-reply threads by default. So the end of
+  a turn could resolve threads on GitHub with no agent involved, including
+  after a user said "don't resolve", while the docs called the hook
+  read-only. With the judge saved as `on_cycle`, the same run also sent the
+  findings to the judge a second time. The hook now passes
+  `--no-resolve-outdated`, `--no-resolve-addressed-by-reply` and
+  `--judge-mode off`; the agent's own fetch still resolves as before.
+
 - **Copilot's quota refusal is read as a refusal.** Copilot answers a request
   it has no quota for with a review of the head ("Copilot was unable to
   review this pull request because the user who requested the review has

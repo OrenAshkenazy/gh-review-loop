@@ -6344,8 +6344,10 @@ def main() -> int:
             # run block prior_finding_fingerprints() reads. Reading it after
             # would mark every finding on a capped/human/stopped receipt "new".
             prior_fps = prior_finding_fingerprints(pr)
-            # --cycle-summary is read-only: print the block but never append a
-            # record or clear the accumulator, so it is safe to call every cycle.
+            # --cycle-summary never appends a record or clears the accumulator,
+            # so it is safe to call every cycle. It is not read-only on GitHub:
+            # the resolve step above ran unless --no-resolve-* was passed, which
+            # is why the Stop hook passes both (loop_summary_hook.BACKSTOP_FLAGS).
             if args.record_run:
                 try:
                     metrics.append_record(record)

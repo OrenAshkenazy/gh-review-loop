@@ -9,10 +9,14 @@ summary (``last_summary_seq`` lags), it emits the authoritative summary now by
 shelling out to ``fetch_gemini_threads.py --cycle-summary``.
 
 It is network-gated by local state: outside an active loop it is a fast no-op
-that never touches git or GitHub. ``--cycle-summary`` is read-only — it stamps
-``last_summary_seq`` so the hook never repeats a summary the agent already
-showed, and it never appends a metrics record or clears the accumulator (the
-agent still owns the single terminal ``--record-run``).
+that never touches git or GitHub. Inside one it only reads the PR: a Stop hook
+runs without the agent, so it must not act where the agent might have been told
+not to. The fetch resolves outdated and addressed-by-reply threads by default,
+and runs the opt-in judge on every cycle, so the hook turns all three off
+(``BACKSTOP_FLAGS``). Locally it stamps ``last_summary_seq`` so the hook never
+repeats a summary the agent already showed; it never appends a metrics record
+or clears the accumulator (the agent still owns the single terminal
+``--record-run``).
 """
 
 from __future__ import annotations
@@ -33,6 +37,25 @@ from loop_state import (  # noqa: E402 — slim, stdlib-only (see #83)
     resolve_current_repo,
     summary_is_stale,
 )
+
+
+# Everything the backstop passes to the fetch after ``--pr``. The two
+# ``--no-resolve-*`` flags keep it from resolving review threads on GitHub (a
+# user may have told the agent not to; the hook cannot know), ``--auto-snapshot``
+# returns before the receipt comment is posted, and ``--judge-mode off`` keeps a
+# saved ``on_cycle`` judge from sending findings out a second time.
+BACKSTOP_FLAGS = (
+    "--cycle-summary",
+    "--auto-snapshot",
+    "--no-resolve-outdated",
+    "--no-resolve-addressed-by-reply",
+    "--judge-mode", "off",
+)
+
+
+def backstop_args(pr_url: str) -> list[str]:
+    """The fetch arguments for a read-only backstop summary of ``pr_url``."""
+    return ["--pr", pr_url, *BACKSTOP_FLAGS]
 
 
 def select_backstop_pr(repo_full: str) -> int | None:
@@ -90,9 +113,7 @@ def main() -> int:
     cmd = [
         sys.executable,
         os.path.join(HERE, "fetch_gemini_threads.py"),
-        "--pr", pr_url,
-        "--cycle-summary",
-        "--auto-snapshot",
+        *backstop_args(pr_url),
     ]
     try:
         proc = subprocess.run(
