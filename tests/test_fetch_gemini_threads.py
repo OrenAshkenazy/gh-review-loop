@@ -2740,6 +2740,106 @@ class TestSingleChannelReceiptDelivery:
         assert posted == []
         assert "[loop] Summary (auto" in capsys.readouterr().out
 
+    def _stub_resolvable_threads(self, fgt, monkeypatch, pr, posted, resolved):
+        """A PR with one outdated and one addressed-by-reply reviewer thread:
+        the two kinds a default fetch resolves on GitHub."""
+        self._stub(fgt, monkeypatch, pr, [], posted)
+        monkeypatch.setattr(
+            fgt, "outdated_unresolved_threads", lambda pull_request, author: [{"id": "T_outdated"}]
+        )
+        monkeypatch.setattr(
+            fgt, "addressed_by_reply_threads", lambda pull_request, author: [{"id": "T_replied"}]
+        )
+        monkeypatch.setattr(
+            fgt, "resolve_thread", lambda thread_id, **kwargs: resolved.append(thread_id)
+        )
+
+    def test_stop_hook_backstop_resolves_no_thread(self, tmp_path, monkeypatch, capsys):
+        """The Stop hook runs with no agent in the loop, so its fetch must not
+        resolve threads: a user may have told the agent not to."""
+        monkeypatch.setenv("GGRL_STATE_DIR", str(tmp_path))
+        import fetch_gemini_threads as fgt
+        from loop_summary_hook import backstop_args
+
+        pr = PullRequest(owner="o", repo="r", number=7)
+        update_run_tracking(pr, [("t1", "a.py")])
+        posted: list = []
+        resolved: list = []
+        self._stub_resolvable_threads(fgt, monkeypatch, pr, posted, resolved)
+        # Exactly what the hook passes; --no-agent-filter only keeps the test
+        # off `gh api user`.
+        monkeypatch.setattr(sys, "argv", [
+            "fetch_gemini_threads.py",
+            *backstop_args("https://github.com/o/r/pull/7"),
+            "--no-agent-filter",
+        ])
+
+        assert fgt.main() == 0
+        assert resolved == []
+        assert posted == []
+        assert "[loop] Summary (auto" in capsys.readouterr().out
+
+    def test_cycle_summary_resolves_threads_unless_told_not_to(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """Why the hook must pass the flags: --cycle-summary alone goes
+        through the default resolve step, like any other fetch."""
+        monkeypatch.setenv("GGRL_STATE_DIR", str(tmp_path))
+        import fetch_gemini_threads as fgt
+
+        pr = PullRequest(owner="o", repo="r", number=7)
+        update_run_tracking(pr, [("t1", "a.py")])
+        resolved: list = []
+        self._stub_resolvable_threads(fgt, monkeypatch, pr, [], resolved)
+        monkeypatch.setattr(sys, "argv", [
+            "fetch_gemini_threads.py", "--pr", "https://github.com/o/r/pull/7",
+            "--cycle-summary", "--auto-snapshot",
+            "--judge-mode", "off", "--no-agent-filter",
+        ])
+
+        assert fgt.main() == 0
+        assert resolved == ["T_outdated", "T_replied"]
+
+    def test_stop_hook_backstop_never_runs_the_judge(self, tmp_path, monkeypatch, capsys):
+        """A judge saved as on_cycle runs on every fetch that is not the
+        terminal one. The backstop is a second fetch of the same cycle, so it
+        would send the same findings out again."""
+        monkeypatch.setenv("GGRL_STATE_DIR", str(tmp_path))
+        import fetch_gemini_threads as fgt
+        import judge
+        from loop_summary_hook import backstop_args
+
+        pr = PullRequest(owner="o", repo="r", number=7)
+        update_run_tracking(pr, [("t1", "a.py")])
+        self._stub(fgt, monkeypatch, pr, [], [])
+        real_load = fgt.load_preferences_with_fallback
+        monkeypatch.setattr(
+            fgt, "load_preferences_with_fallback",
+            lambda *a, **k: {**real_load(*a, **k), "judge_mode": "on_cycle"},
+        )
+        asked: list = []
+
+        class _Client:
+            def __init__(self, *args, **kwargs):
+                asked.append("built")
+
+            def is_ready(self):
+                return False, "no key in a test"
+
+        monkeypatch.setattr(judge, "JudgeClient", _Client)
+        base = ["fetch_gemini_threads.py", "--no-agent-filter"]
+
+        monkeypatch.setattr(sys, "argv", [*base, *backstop_args("https://github.com/o/r/pull/7")])
+        assert fgt.main() == 0
+        assert asked == []
+
+        # Control: the same call without the hook's judge flag reaches the judge.
+        without_judge_flag = [a for a in backstop_args("https://github.com/o/r/pull/7")
+                              if a not in ("--judge-mode", "off")]
+        monkeypatch.setattr(sys, "argv", [*base, *without_judge_flag])
+        assert fgt.main() == 0
+        assert asked == ["built"]
+
     def test_dry_run_falls_back_to_stdout_receipt(self, tmp_path, monkeypatch, capsys):
         monkeypatch.setenv("GGRL_STATE_DIR", str(tmp_path))
         import fetch_gemini_threads as fgt
