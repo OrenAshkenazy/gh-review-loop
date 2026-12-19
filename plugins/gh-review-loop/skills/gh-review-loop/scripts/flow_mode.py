@@ -147,6 +147,7 @@ def save_flow(
     max_rereview_requests: int | None = None,
     verify_command: str | None = None,
     verify_timeout_seconds: int | None = None,
+    reviewer_reviews_on_push: bool = False,
 ) -> dict[str, Any]:
     """Persist the flow block for one PR, replacing any earlier one."""
     flow: dict[str, Any] = {"name": name.strip() or "flow", "set_at": _now()}
@@ -157,6 +158,8 @@ def save_flow(
         flow["verify_timeout_seconds"] = int(
             verify_timeout_seconds or DEFAULT_VERIFY_TIMEOUT_SECONDS
         )
+    if reviewer_reviews_on_push:
+        flow["reviewer_reviews_on_push"] = True
 
     def mutate(state: dict[str, Any]) -> dict[str, Any]:
         key = _find_key(state, repo, pr) or _key(repo, pr)
@@ -201,6 +204,33 @@ def flow_cap(flow: dict[str, Any] | None) -> int | None:
     return value
 
 
+def never_ping(flow: dict[str, Any] | None) -> bool:
+    """True when the flow said its reviewer reviews every push by itself.
+
+    Then a trigger comment is never posted: the loop waits for the push
+    review. Some repositories bind a reviewer mention to a different job
+    (one that edits the branch), so a ping there does harm, not a review.
+    """
+    return isinstance(flow, dict) and flow.get("reviewer_reviews_on_push") is True
+
+
+def ping_disabled_payload(repo: str, pr: int, reviewer: str, head: str | None) -> dict[str, Any]:
+    return {
+        "status": "ping_disabled",
+        "posted": False,
+        "repo": repo,
+        "pr": pr,
+        "reviewer": reviewer,
+        "head": head,
+        "message": (
+            f"No re-review posted on {repo}#{pr}: the calling flow said {reviewer} reviews "
+            "every push by itself, and no push review for this head is pending (none "
+            "came after its checks finished, or the head's arrival is unknown). Stop and "
+            "hand back to the flow."
+        ),
+    }
+
+
 def flow_profile(flow: dict[str, Any] | None) -> dict[str, Any] | None:
     """A one-check verification profile built from the flow's command, or None."""
     if not isinstance(flow, dict):
@@ -228,6 +258,8 @@ def describe_flow(flow: dict[str, Any]) -> str:
     parts.append(f"re-review cap {cap}" if cap is not None else "re-review cap from preferences")
     parts.append("outdated and addressed threads left open for the flow")
     parts.append("receipt printed here, not posted on the PR")
+    if never_ping(flow):
+        parts.append("the reviewer reviews every push: never ping it")
     command = flow.get("verify_command")
     parts.append(f"verify: {command}" if command else "verify: saved profile")
     parts.append("at the cap or a human call: stop and hand back, never ask")

@@ -281,3 +281,53 @@ class TestFetch:
         )
         assert fgt.main() == 0
         assert flow_mode.load_flow("o/r", 5) is None
+
+
+class TestNeverPing:
+    """--reviewer-reviews-on-push: wait for the push review, never post a trigger."""
+
+    ARGS = ["--repo", "o/r", "--pr", "7", "--json", "--no-cap-check",
+            "--reviewer-login", "github-actions", "--reviewer-vendor", "claude"]
+
+    def _patch(self, monkeypatch, summary):
+        waits = []
+        monkeypatch.setattr(request_rereview, "head_already_reviewed", lambda *a, **k: None)
+        monkeypatch.setattr(request_rereview, "recorded_push_waits", lambda *a: [])
+        monkeypatch.setattr(request_rereview, "read_summary_pull_request", lambda *a: {"x": 1} if summary else None)
+        monkeypatch.setattr(request_rereview, "summary_review_state", lambda *a, **k: summary)
+        monkeypatch.setattr(request_rereview, "record_push_review_wait", lambda *a: waits.append(a))
+        monkeypatch.setattr(
+            request_rereview, "resolve_review_trigger", lambda **kw: ("@claude", "github-actions")
+        )
+
+        def no_post(*args, **kwargs):
+            raise AssertionError("a never-ping flow must not post a trigger comment")
+
+        monkeypatch.setattr(request_rereview, "post_rereview", no_post)
+        return waits
+
+    def test_waits_for_the_push_review_after_one_unasked_summary(self, state, worktree, monkeypatch, capsys):
+        # One summary so far: the plugin alone would not know the repo reviews
+        # every push, and would ping. The flow says it does: wait instead.
+        waits = self._patch(monkeypatch, {
+            "head": "abc", "arrived_at": "2026-12-19T10:00:00Z", "covers_head": False,
+            "push_reviewed": False, "reviews_on_push": False, "checks_done": False,
+        })
+        flow_mode.save_flow("o/r", 7, name="dev-flow", reviewer_reviews_on_push=True)
+        assert request_rereview.main(self.ARGS) == 0
+        assert json.loads(capsys.readouterr().out)["status"] == "review_pending"
+        assert len(waits) == 1
+
+    def test_hands_back_when_no_push_review_can_be_awaited(self, state, worktree, monkeypatch, capsys):
+        self._patch(monkeypatch, None)
+        flow_mode.save_flow("o/r", 7, name="dev-flow", reviewer_reviews_on_push=True)
+        assert request_rereview.main(self.ARGS) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["status"] == "ping_disabled" and payload["posted"] is False
+
+    def test_fetch_saves_it_and_needs_flow(self, state, worktree, monkeypatch, capsys):
+        monkeypatch.setattr(sys, "argv", ["fetch_gemini_threads.py", "--reviewer-reviews-on-push"])
+        assert fgt.main() == 1
+        assert "need --flow" in capsys.readouterr().err
+        assert flow_mode.never_ping(flow_mode.save_flow("o/r", 7, name="f", reviewer_reviews_on_push=True))
+        assert not flow_mode.never_ping(flow_mode.save_flow("o/r", 7, name="f"))

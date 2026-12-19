@@ -324,7 +324,7 @@ Judge settings live in the same file; the script preserves `max_rereview_request
 A workflow that owns the PR lifecycle (an orchestrator, a `/goal` run) can call the loop as its review step and keep it from starting on its own:
 
 - **Stand down in the workflow's worktree:** `flow_mode.py stand-down on --by <name>` writes a marker into that worktree's git dir (`GH_REVIEW_LOOP_STAND_DOWN=1` does it for a session). The loop then refuses to start there unless the workflow calls it, or the person explicitly asks.
-- **Call it with the workflow's settings:** one fetch with `--flow <name> --max-rereview-requests <rounds left> --reviewer <bot> --reviewer-source confirmed --verify-command "<gate command>"`. Every later call for that PR inherits them: the workflow's command replaces the verification profile, no question is asked, outdated threads stay open for the workflow to answer, and the receipt prints in chat instead of on the PR.
+- **Call it with the workflow's settings:** one fetch with `--flow <name> --max-rereview-requests <rounds left> --reviewer <bot> --reviewer-source confirmed --verify-command "<gate command>"` (plus `--reviewer-reviews-on-push` when the reviewer is a CI job that reviews every push, so the loop never pings it). Every later call for that PR inherits them: the workflow's command replaces the verification profile, no question is asked, outdated threads stay open for the workflow to answer, and the receipt prints in chat instead of on the PR.
 
 Details: [`references/flow-integration.md`](plugins/gh-review-loop/skills/gh-review-loop/references/flow-integration.md).
 

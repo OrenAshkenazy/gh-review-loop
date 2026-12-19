@@ -5432,6 +5432,15 @@ def main() -> int:
         help="With --verify-command: its timeout in seconds (default 3600).",
     )
     parser.add_argument(
+        "--reviewer-reviews-on-push",
+        action="store_true",
+        help=(
+            "With --flow: the reviewer reviews every push by itself, so the loop never "
+            "posts a trigger comment and waits for the push review instead (for a "
+            "repository where the reviewer's mention starts a different job)."
+        ),
+    )
+    parser.add_argument(
         "--ignore-stand-down",
         action="store_true",
         help=(
@@ -5718,8 +5727,13 @@ def main() -> int:
         )
         return 0
 
-    if (args.verify_command or args.verify_timeout is not None) and not args.flow:
-        print("error: --verify-command and --verify-timeout need --flow NAME.", file=sys.stderr)
+    if (
+        args.verify_command or args.verify_timeout is not None or args.reviewer_reviews_on_push
+    ) and not args.flow:
+        print(
+            "error: --verify-command, --verify-timeout and --reviewer-reviews-on-push need --flow NAME.",
+            file=sys.stderr,
+        )
         return 1
     active_flow: dict[str, Any] | None = None
     try:
@@ -5735,6 +5749,7 @@ def main() -> int:
                 max_rereview_requests=cli_rereview_limit,
                 verify_command=args.verify_command,
                 verify_timeout_seconds=args.verify_timeout,
+                reviewer_reviews_on_push=args.reviewer_reviews_on_push,
             )
         active_flow = flow_mode.load_flow(flow_repo, pr.number)
         if (

@@ -2466,6 +2466,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
     if args.max_rereview_requests is None:
         args.max_rereview_requests = flow_mode.flow_cap(flow)
+    args.never_ping = flow_mode.never_ping(flow)
     if args.reviewer_vendor:
         if not args.reviewer_login:
             print("error: --reviewer-vendor needs --reviewer-login.", file=sys.stderr)
@@ -2554,7 +2555,8 @@ def main(argv: list[str] | None = None) -> int:
                 _emit(already_reviewed_payload(args.repo, args.pr, reviewer, summary["head"]),
                       json_output=args.json_output)
                 return 0
-            if summary["reviews_on_push"] and summary["arrived_at"] and push_waits is not None:
+            reviews_on_push = summary["reviews_on_push"] or getattr(args, "never_ping", False)
+            if reviews_on_push and summary["arrived_at"] and push_waits is not None:
                 # The first request for a head always waits: right after a push
                 # the job's check may not exist yet. A retry waits only while
                 # the head's checks run and the wait is younger than the
@@ -2646,6 +2648,13 @@ def main(argv: list[str] | None = None) -> int:
             record_push_review_wait(args.repo, args.pr, reviewer, push_wait["head"], utc_now_iso())
             _emit(push_review_pending_payload(
                 args.repo, args.pr, reviewer, push_wait["head"], push_wait["arrived_at"],
+            ), json_output=args.json_output)
+            return 0
+        if getattr(args, "never_ping", False):
+            # The flow said the reviewer reviews every push; a mention would
+            # start whatever job the repository binds to it. Hand back instead.
+            _emit(flow_mode.ping_disabled_payload(
+                args.repo, args.pr, reviewer_login or "the reviewer", head,
             ), json_output=args.json_output)
             return 0
         payload = post_rereview(args.repo, args.pr, phrase, dry_run=args.dry_run)

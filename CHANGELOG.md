@@ -18,7 +18,11 @@ All notable changes to this project will be documented in this file. The format 
   open for the workflow to answer, and the receipt printed in chat instead of
   posted on the PR. At the cap or a human call the agent stops without asking
   and hands the open findings back. `--ignore-stand-down` is for an explicit
-  ask; `--record-run` clears the block.
+  ask; `--record-run` clears the block. `--reviewer-reviews-on-push` tells
+  the loop the reviewer is a CI job that reviews every push: it waits for the
+  push review and never posts a trigger comment (`ping_disabled` when none
+  can be awaited), for repositories where the reviewer's mention starts a
+  different job.
 - **What each reviewer pass found (#124).** Every real fetch folds into one
   entry per session cycle: open findings, new ones, how many of the new sit
   on lines the loop changed (fix-induced) and how many do not, and the

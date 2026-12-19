@@ -21,7 +21,7 @@ The flow starts the loop with one fetch; every later call for that PR (fetches, 
 ```bash
 python3 "$GGRL_PLUGIN_ROOT/skills/gh-review-loop/scripts/fetch_gemini_threads.py" --pr <URL> \
   --flow <flow name> --max-rereview-requests <rounds the flow has left> \
-  --reviewer <bot login> --reviewer-source confirmed \
+  --reviewer <bot login> --reviewer-source confirmed [--reviewer-reviews-on-push] \
   --verify-command "<the flow's gate command with its arguments>" [--verify-timeout <seconds>]
 ```
 
@@ -29,6 +29,7 @@ python3 "$GGRL_PLUGIN_ROOT/skills/gh-review-loop/scripts/fetch_gemini_threads.py
 |---|---|
 | `--max-rereview-requests N` | The cap for this PR, also in `request_rereview.py`. The flow passes the rounds it has left, so its own count across all reviewers holds. `0` means fix and verify once, request no re-review. |
 | `--reviewer … --reviewer-source confirmed` | No reviewer question. |
+| `--reviewer-reviews-on-push` | The reviewer reviews every push by itself (a CI job). The loop never posts a trigger comment: `request_rereview.py` waits for the push review (`review_pending`, counted as the cycle), or returns `ping_disabled` when none can be awaited. Use it where the reviewer's mention starts a different job, such as one that edits the branch. |
 | `--verify-command` | Replaces the saved profile for this PR: `run_profile.py` runs it as the one required check (no shell, repo root, default timeout 3600 s), and the first-run profile gate does not block edits. The flow's push guard sees its own gate run on the exact commit, so tests run once. |
 | (always) | Outdated and addressed-by-reply threads stay open: the flow replies with the fixing SHA, then resolves. |
 | (always) | No receipt comment on the PR: `--cycle-summary` and `--record-run` print the full receipt in chat. |
@@ -38,6 +39,8 @@ python3 "$GGRL_PLUGIN_ROOT/skills/gh-review-loop/scripts/fetch_gemini_threads.py
 ## How the agent runs a flow-mode loop
 
 - Same workflow as SKILL.md: fetch, fix, verify, commit, push, re-review, wait, record. Verify with `run_profile.py <owner/repo> <repo_root>` as always; it picks up the flow's command.
+- **Commit before verifying** when the flow's command records a pass for the exact commit (a gate behind a push guard): fix, commit, verify, then push that commit; a fix to the fix is a new commit and a new verify. Run a verify that can outlast a foreground call in the background.
+- `ping_disabled` is a stop: hand back, never post the mention yourself.
 - **Never ask.** The flow is unattended or asks its own questions. At the cap with findings still open, or on a human-decision finding, stop without asking: `--record-run --outcome capped` (or `human`), then hand back to the flow the `[loop] Summary` and the open findings (path, line, URL). The flow parks or decides them.
 - Do not resolve threads the flow answers. Reply in a thread only when the flow asked the loop to.
 - The flow's own push guard and gate rules apply on top of the loop's: run the push as the flow requires.
