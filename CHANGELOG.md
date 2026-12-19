@@ -6,6 +6,19 @@ All notable changes to this project will be documented in this file. The format 
 
 ### Added
 
+- **Flow mode and stand-down: run the loop as a workflow's review step.** A
+  workflow that owns the PR (dev-flow, a `/goal` run) marks its worktree with
+  `flow_mode.py stand-down on --by <name>` (or `GH_REVIEW_LOOP_STAND_DOWN=1`);
+  the fetch then exits 3 with `stand_down` and `request_rereview.py` returns
+  `status: stand_down` without posting, so the loop never starts by itself
+  there. The workflow calls it with `--flow <name>`, which saves a per-PR flow
+  block that every later call reads: the cap the workflow hands over (rounds
+  it has left), `--verify-command` in place of the saved profile (no first-run
+  question, the workflow's gate runs once), outdated and addressed threads left
+  open for the workflow to answer, and the receipt printed in chat instead of
+  posted on the PR. At the cap or a human call the agent stops without asking
+  and hands the open findings back. `--ignore-stand-down` is for an explicit
+  ask; `--record-run` clears the block.
 - **What each reviewer pass found (#124).** Every real fetch folds into one
   entry per session cycle: open findings, new ones, how many of the new sit
   on lines the loop changed (fix-induced) and how many do not, and the

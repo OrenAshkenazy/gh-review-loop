@@ -558,7 +558,14 @@ def main(argv: list[str]) -> int:
         print(json.dumps({"verification": "skipped",
                           "reason": "judge module unavailable"}))
         return 0
-    profile = get_profile(repo)
+    # A calling flow's own command replaces the saved profile for its PR.
+    try:
+        import flow_mode  # noqa: PLC0415
+        profile = flow_mode.flow_profile(flow_mode.flow_for_active_run(repo))
+    except Exception:  # noqa: BLE001 — a broken state file must not stop verify
+        profile = None
+    if profile is None:
+        profile = get_profile(repo)
     if (
         not isinstance(profile, dict)
         or profile.get("source") == "skipped"

@@ -29,6 +29,7 @@ This file holds the every-cycle happy path. Read the referenced file **at the po
 | `references/terminal-report.md` | Terminal `[loop] Summary` has `remaining_actionable > 0` |
 | `references/ci-checks.md` | The fetch prints a `[loop] CI:` block (failing or pending head checks) |
 | `references/churn.md` | The fetch prints `[loop] Fix-induced:`, `[loop] churn:` or `[loop] Late findings:` |
+| `references/flow-integration.md` | A fetch prints `stand_down` or `[loop] flow mode`; a workflow (dev-flow, `/goal`) calls the loop as its review step |
 | `references/resume-and-recovery.md` | Re-invocation at the cap; new pushes after the loop stopped; resumed/compacted session |
 | `references/variations.md` | Phrasing isn't the plain default loop (severity filters, audit-only, cap changes, judge modes, stats) |
 | `references/script-usage.md` | Any invocation not shown inline (wait catalog + outcome handling, discovery, read-only, dry-run, JSON, history) |
@@ -94,13 +95,13 @@ An opt-in, read-only OpenAI judge can classify findings. **Off by default; nothi
 
 ## Stopping Conditions
 
-Stop and report instead of pushing or re-asking when any is true: **1. Cap reached** (`capped`) — ask once: stop, or raise to N (`--max-rereview-requests N`). **2. All clean** — no `UNRESOLVED` actionable threads after cleanup. **3. Human decision required** — remaining threads are informational, duplicate, contradictory, or need a human call (incl. `ADDRESSED_BY_REPLY`). **4. Test regression** — a failure the fix did not clearly cause. **5. No progress** — the script prints `[loop] no_progress: …`: stop at once with `--record-run --outcome no_progress`; do not push or re-request. **6. CI failed** — the `[loop] CI:` block shows a failing head check and no actionable thread is left: `--outcome ci_failed` (`references/ci-checks.md`). **7. Churn** — the script prints `[loop] churn: …`: `--outcome churn` unless the user said to ignore churn.
+Stop and report instead of pushing or re-asking when any is true: **1. Cap reached** (`capped`) — ask once: stop, or raise to N (`--max-rereview-requests N`); flow mode never asks. **2. All clean** — no `UNRESOLVED` actionable threads after cleanup. **3. Human decision required** — remaining threads are informational, duplicate, contradictory, or need a human call (incl. `ADDRESSED_BY_REPLY`). **4. Test regression** — a failure the fix did not clearly cause. **5. No progress** — the script prints `[loop] no_progress: …`: stop at once with `--record-run --outcome no_progress`; do not push or re-request. **6. CI failed** — the `[loop] CI:` block shows a failing head check and no actionable thread is left: `--outcome ci_failed` (`references/ci-checks.md`). **7. Churn** — the script prints `[loop] churn: …`: `--outcome churn` unless the user said to ignore churn.
 
 At the cap still run cleanup, terminal classification, metrics, and the final summary. Re-invocation at the cap is a resume signal — load `references/resume-and-recovery.md` first.
 
 ## Workflow
 
-1. **Trigger by default after PR creation.** "Create the PR", "ship this", "run the review loop" all authorize the full loop.
+1. **Trigger by default after PR creation.** "Create the PR", "ship this", "run the review loop" all authorize the full loop. A `stand_down` result (exit 3) means a calling flow owns this worktree: stop, start nothing.
 2. **Resolve the PR** — given URL/number, else `gh pr view --json number,url,headRefName,baseRefName`. No PR → report the blocker.
 3. **Select the reviewer** (persisted → continue silently; else see Reviewer Selection).
 4. **Wait for the first review.** `reviewerSelection.auto_reviews: false` (Codex, Copilot, Claude) and no review activity → post the trigger via `request_rereview.py` first, then wait with `--after`; waiting without pinging burns the whole timeout. Activity already present → skip the wait and fetch. Timeout → say so; never invent feedback.

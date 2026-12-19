@@ -363,8 +363,11 @@ def format_profile_intro_block(profile: Any, repo: str) -> str:
     if not checks:
         return "[loop] Verification profile: missing or malformed, using ad hoc verification."
 
+    header = "[loop] Repo-aware verification profile"
+    if profile.get("source") == "flow":
+        header = f"[loop] Verification set by the calling flow ({profile.get('flow') or 'flow'})"
     lines = [
-        "[loop] Repo-aware verification profile",
+        header,
         f"Profile: {repo}",
         "Checks:",
     ]
