@@ -14,6 +14,7 @@ import pytest
 import fetch_gemini_threads as fgt
 import flow_mode
 import judge
+import metrics
 import request_rereview
 import run_profile
 from fetch_gemini_threads import PullRequest, save_sticky_state
@@ -246,7 +247,7 @@ class TestFetch:
             "--verify-command", "bash gate.sh --base main",
         ) == 0
         captured = capsys.readouterr()
-        assert "[loop] flow mode (dev-flow): re-review cap 2;" in captured.err
+        assert "[loop] flow mode (dev-flow): 2 round(s) left: re-review cap 2 (0 already posted on this PR);" in captured.err
         payload = json.loads(captured.out)
         assert payload["humanBlocks"]["profileBlocksProvisional"] is False
         assert "Verification set by the calling flow (dev-flow)" in payload["humanBlocks"]["profileIntro"]
@@ -331,3 +332,84 @@ class TestNeverPing:
         assert "need --flow" in capsys.readouterr().err
         assert flow_mode.never_ping(flow_mode.save_flow("o/r", 7, name="f", reviewer_reviews_on_push=True))
         assert not flow_mode.never_ping(flow_mode.save_flow("o/r", 7, name="f"))
+
+
+class TestRoundsLeftBecomeATotal:
+    """The cap is a total for the PR; a flow hands over the rounds it has left."""
+
+    def test_anchor_adds_the_requests_already_posted(self, state):
+        flow_mode.save_flow("o/r", 9, name="f", max_rereview_requests=1)
+        flow = flow_mode.anchor_flow_cap("o/r", 9, 2)
+        assert flow_mode.flow_cap(flow) == 3 and flow["posted_before"] == 2
+        assert flow_mode.flow_cap(flow_mode.load_flow("o/r", 9)) == 3
+
+    def test_anchor_holds_as_the_run_posts_requests(self, state):
+        flow_mode.save_flow("o/r", 9, name="f", max_rereview_requests=1)
+        flow_mode.anchor_flow_cap("o/r", 9, 2)
+        assert flow_mode.flow_cap(flow_mode.anchor_flow_cap("o/r", 9, 3)) == 3
+
+    def test_repeating_the_same_rounds_does_not_slide_the_cap(self, state):
+        flow_mode.save_flow("o/r", 9, name="f", max_rereview_requests=1)
+        flow_mode.anchor_flow_cap("o/r", 9, 2)
+        flow_mode.save_flow("o/r", 9, name="f", max_rereview_requests=1)
+        assert flow_mode.flow_cap(flow_mode.anchor_flow_cap("o/r", 9, 3)) == 3
+
+    def test_a_new_number_is_a_new_hand_over(self, state):
+        flow_mode.save_flow("o/r", 9, name="f", max_rereview_requests=2)
+        flow_mode.anchor_flow_cap("o/r", 9, 0)
+        flow_mode.save_flow("o/r", 9, name="f", max_rereview_requests=1)
+        assert flow_mode.flow_cap(flow_mode.anchor_flow_cap("o/r", 9, 1)) == 2
+
+    def test_zero_rounds_stay_zero_more(self, state):
+        flow_mode.save_flow("o/r", 9, name="f", max_rereview_requests=0)
+        assert flow_mode.flow_cap(flow_mode.anchor_flow_cap("o/r", 9, 2)) == 2
+
+    def test_no_flow_block_is_left_alone(self, state):
+        assert flow_mode.anchor_flow_cap("o/r", 9, 2) is None
+
+    def test_fetch_anchors_on_requests_already_posted(self, state, worktree, monkeypatch, capsys):
+        helper = TestFetch()
+        helper._patch(monkeypatch)
+        monkeypatch.setattr(fgt, "rereview_requests", lambda *a, **k: [{}, {}])
+        assert helper._main(monkeypatch, "--flow", "dev-flow", "--max-rereview-requests", "1") == 0
+        assert "1 round(s) left: re-review cap 3 (2 already posted on this PR)" in capsys.readouterr().err
+        assert flow_mode.flow_cap(flow_mode.load_flow("o/r", 5)) == 3
+
+
+class TestHandBack:
+    RECORD = {"outcome": "capped", "remaining_actionable": 3}
+
+    def test_splits_fixed_from_unfixed(self):
+        line = metrics.format_hand_back(self.RECORD, 1)
+        assert line.startswith("Hand-back: stopped as capped with 3 threads still open on GitHub")
+        assert "2 not fixed, 1 fixed in this run (thread not resolved yet)" in line
+
+    def test_no_split_when_nothing_was_marked_fixed(self):
+        line = metrics.format_hand_back({"outcome": "human", "remaining_actionable": 1})
+        assert "with 1 thread still open on GitHub;" in line and "not fixed" not in line
+
+    def test_clean_run_has_nothing_to_hand_back(self):
+        assert metrics.format_hand_back({"outcome": "clean", "remaining_actionable": 0}) == ""
+
+    def test_fixed_tag_on_the_findings_list(self):
+        block = metrics.format_findings_block(
+            [{"path": "a.py", "line": 3, "url": "https://x/1", "likely_fixed": True},
+             {"path": "b.py", "line": 4, "url": "https://x/2"}]
+        )
+        assert block.count("fixed in this run, thread still open") == 1
+
+
+class TestFixedFindingAliases:
+    THREAD = {
+        "id": "PRRT_abc",
+        "comments": {"nodes": [{"url": "https://github.com/o/r/pull/5#discussion_r4992187037"}]},
+    }
+
+    def test_what_the_fetch_shows_names_the_thread(self):
+        assert fgt.finding_marker_aliases(self.THREAD) == {
+            "PRRT_abc", "https://github.com/o/r/pull/5#discussion_r4992187037",
+            "4992187037", "discussion_r4992187037",
+        }
+
+    def test_thread_without_comments(self):
+        assert fgt.finding_marker_aliases({"id": "PRRT_x", "comments": {"nodes": []}}) == {"PRRT_x"}

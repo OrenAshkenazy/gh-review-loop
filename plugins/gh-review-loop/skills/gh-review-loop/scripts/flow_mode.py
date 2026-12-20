@@ -149,9 +149,17 @@ def save_flow(
     verify_timeout_seconds: int | None = None,
     reviewer_reviews_on_push: bool = False,
 ) -> dict[str, Any]:
-    """Persist the flow block for one PR, replacing any earlier one."""
+    """Persist the flow block for one PR, replacing any earlier one.
+
+    ``max_rereview_requests`` is the rounds the flow has left. The loop's cap
+    is a total for the PR, so the first fetch adds the requests already posted
+    (``anchor_flow_cap``). Saving the same rounds again keeps that anchor: an
+    agent that repeats ``--flow`` on every fetch must not slide the cap up. A
+    different number is a new hand-over and is anchored afresh.
+    """
     flow: dict[str, Any] = {"name": name.strip() or "flow", "set_at": _now()}
     if max_rereview_requests is not None:
+        flow["rounds_left"] = int(max_rereview_requests)
         flow["max_rereview_requests"] = int(max_rereview_requests)
     if verify_command and verify_command.strip():
         flow["verify_command"] = verify_command.strip()
@@ -166,8 +174,44 @@ def save_flow(
         entry = state.get(key)
         if not isinstance(entry, dict):
             entry = {}
+        earlier = entry.get(FLOW_KEY)
+        if (
+            isinstance(earlier, dict)
+            and "rounds_left" in flow
+            and earlier.get("rounds_left") == flow["rounds_left"]
+            and _is_count(earlier.get("posted_before"))
+        ):
+            flow["posted_before"] = earlier["posted_before"]
+            flow["max_rereview_requests"] = earlier["posted_before"] + flow["rounds_left"]
         entry[FLOW_KEY] = flow
         state[key] = entry
+        return flow
+
+    return mutate_sticky_state(mutate)
+
+
+def _is_count(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def anchor_flow_cap(repo: str, pr: int, posted: int) -> dict[str, Any] | None:
+    """Turn the flow's rounds left into a total, once per hand-over.
+
+    ``posted`` is how many re-review requests the loop already counts on the
+    PR. Both scripts refuse a request when the count has reached the cap, so
+    passing the rounds left as the cap would stop a second call on the same PR
+    before it used any of them. Returns the flow block, anchored or not.
+    """
+
+    def mutate(state: dict[str, Any]) -> dict[str, Any] | None:
+        key = _find_key(state, repo, pr)
+        entry = state.get(key) if key else None
+        flow = entry.get(FLOW_KEY) if isinstance(entry, dict) else None
+        if not isinstance(flow, dict):
+            return None
+        if _is_count(flow.get("rounds_left")) and not _is_count(flow.get("posted_before")):
+            flow["posted_before"] = max(0, int(posted))
+            flow["max_rereview_requests"] = flow["posted_before"] + flow["rounds_left"]
         return flow
 
     return mutate_sticky_state(mutate)
@@ -255,7 +299,16 @@ def describe_flow(flow: dict[str, Any]) -> str:
     """One line naming what the flow changed, for the agent to relay."""
     parts = [f"[loop] flow mode ({flow.get('name') or 'flow'})"]
     cap = flow_cap(flow)
-    parts.append(f"re-review cap {cap}" if cap is not None else "re-review cap from preferences")
+    rounds = flow.get("rounds_left")
+    if cap is None:
+        parts.append("re-review cap from preferences")
+    elif _is_count(rounds) and _is_count(flow.get("posted_before")):
+        parts.append(
+            f"{rounds} round(s) left: re-review cap {cap} "
+            f"({flow['posted_before']} already posted on this PR)"
+        )
+    else:
+        parts.append(f"re-review cap {cap}")
     parts.append("outdated and addressed threads left open for the flow")
     parts.append("receipt printed here, not posted on the PR")
     if never_ping(flow):

@@ -27,7 +27,7 @@ python3 "$GGRL_PLUGIN_ROOT/skills/gh-review-loop/scripts/fetch_gemini_threads.py
 
 | Setting | Effect in flow mode |
 |---|---|
-| `--max-rereview-requests N` | The cap for this PR, also in `request_rereview.py`. The flow passes the rounds it has left, so its own count across all reviewers holds. `0` means fix and verify once, request no re-review. |
+| `--max-rereview-requests N` | The rounds the flow has left, across all its reviewers. The first fetch adds the requests already posted on the PR and saves that total as the cap, also for `request_rereview.py`, so a second call on the same PR still gets its rounds. Repeating the same `N` keeps the total; a different `N` is a new hand-over. `0` means fix and verify once, request no re-review. |
 | `--reviewer … --reviewer-source confirmed` | No reviewer question. |
 | `--reviewer-reviews-on-push` | The reviewer reviews every push by itself (a CI job). The loop never posts a trigger comment: `request_rereview.py` waits for the push review (`review_pending`, counted as the cycle), or returns `ping_disabled` when none can be awaited. Use it where the reviewer's mention starts a different job, such as one that edits the branch. |
 | `--verify-command` | Replaces the saved profile for this PR: `run_profile.py` runs it as the one required check (no shell, repo root, default timeout 3600 s), and the first-run profile gate does not block edits. The flow's push guard sees its own gate run on the exact commit, so tests run once. |
@@ -41,7 +41,7 @@ python3 "$GGRL_PLUGIN_ROOT/skills/gh-review-loop/scripts/fetch_gemini_threads.py
 - Same workflow as SKILL.md: fetch, fix, verify, commit, push, re-review, wait, record. Verify with `run_profile.py <owner/repo> <repo_root>` as always; it picks up the flow's command.
 - **Commit before verifying** when the flow's command records a pass for the exact commit (a gate behind a push guard): fix, commit, verify, then push that commit; a fix to the fix is a new commit and a new verify. Run a verify that can outlast a foreground call in the background.
 - `ping_disabled` is a stop: hand back, never post the mention yourself.
-- **Never ask.** The flow is unattended or asks its own questions. At the cap with findings still open, or on a human-decision finding, stop without asking: `--record-run --outcome capped` (or `human`), then hand back to the flow the `[loop] Summary` and the open findings (path, line, URL). The flow parks or decides them.
+- **Never ask.** The flow is unattended or asks its own questions. At the cap with findings still open, or on a human-decision finding, stop without asking: `--record-run --outcome capped` (or `human`), then hand back to the flow what that call prints: the `[loop] Summary`, its `Hand-back:` line (in place of `Next options:`) and `Findings`. Mark each fix with `--fixed-finding <comment URL>` in that call: its thread is still open, and the line then counts it apart from the unfixed ones (`· fixed in this run, thread still open`). The flow parks or decides them.
 - Do not resolve threads the flow answers. Reply in a thread only when the flow asked the loop to.
 - The flow's own push guard and gate rules apply on top of the loop's: run the push as the flow requires.
 

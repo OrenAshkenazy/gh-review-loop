@@ -10,7 +10,7 @@ A bare `--record-run` silently defaults every field (`fixed_count` 0, no outcome
 - `--verification <passed|failed|skipped>` and `--verification-details '<json>'` — from `run_profile.py` output.
 - `--outcome <clean|capped|human|regression|no_progress|verification_failed|fixed_pending_confirmation|ci_failed|churn>` plus `--outcome-reason '<text>'` (`ci_failed`, `churn`: `references/ci-checks.md`, `references/churn.md`).
 - `--gemini-confirmed` / `--gemini-unconfirmed` — reviewer re-review confirmation from the final wait result.
-- `--fixed-finding <fp>` (repeatable) — per-finding fingerprint markers.
+- `--fixed-finding <id>` (repeatable) — one per finding fixed: its comment URL, the `discussion_r<number>` in it (or the bare number), or the thread id.
 - `--swept-pattern <sig>` (repeatable) — the `sig:` token from the Patterns receipt, for each swept pattern.
 
 ## PR receipt comments

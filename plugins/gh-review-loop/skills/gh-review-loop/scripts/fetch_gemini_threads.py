@@ -3648,6 +3648,31 @@ LIKELY_FIXED_FINDING_STATES = {
 }
 
 
+_DISCUSSION_ID_RE = re.compile(r"#discussion_r(\d+)")
+
+
+def finding_marker_aliases(thread: dict[str, Any]) -> set[str]:
+    """Other names ``--fixed-finding`` accepts for a thread besides its fingerprint.
+
+    The fingerprint is never printed, so an agent can only name a finding by
+    what the fetch shows: the thread id, or its first comment's URL, whose
+    ``discussion_r<number>`` anchor may be given whole or as the bare number.
+    """
+    aliases: set[str] = set()
+    thread_id = thread.get("id")
+    if isinstance(thread_id, str) and thread_id:
+        aliases.add(thread_id)
+    comments = _iter_comments(thread)
+    first = comments[0] if comments and isinstance(comments[0], dict) else {}
+    url = first.get("url")
+    if isinstance(url, str) and url:
+        aliases.add(url)
+        match = _DISCUSSION_ID_RE.search(url)
+        if match:
+            aliases.update({match.group(1), f"discussion_r{match.group(1)}"})
+    return aliases
+
+
 def classify_remaining_finding_states(
     threads: list[dict[str, Any]],
     *,
@@ -3671,7 +3696,11 @@ def classify_remaining_finding_states(
         fingerprint = finding_fingerprint(thread)
         path_val = thread.get("path")
         path = path_val if isinstance(path_val, str) else ""
-        fixed_by_marker = fingerprint in fixed_fingerprints or path in fixed_paths
+        fixed_by_marker = (
+            fingerprint in fixed_fingerprints
+            or path in fixed_paths
+            or bool(finding_marker_aliases(thread) & fixed_fingerprints)
+        )
         file_changed = path in changed_paths or path in fixed_paths
         thread_id = thread.get("id")
         result_key = thread_id if isinstance(thread_id, str) else fingerprint
@@ -5507,8 +5536,10 @@ def main() -> int:
         action="append",
         default=[],
         help=(
-            "Finding fingerprint the agent fixed locally. Repeatable; stored in "
-            "run tracking and used for terminal classification."
+            "A finding the agent fixed locally: its comment URL, the "
+            "discussion_r<number> in that URL (or the bare number), the thread "
+            "id, or the finding fingerprint. Repeatable; stored in run tracking "
+            "and used for terminal classification."
         ),
     )
     parser.add_argument(
@@ -5739,6 +5770,9 @@ def main() -> int:
     try:
         prefs = load_preferences_with_fallback()
         cli_rereview_limit = args.max_rereview_requests
+        # A cap passed without --flow is the caller's own total; one passed
+        # with --flow is the rounds the flow has left (anchored below).
+        own_rereview_limit = cli_rereview_limit is not None and not args.flow
         pr = resolve_pr(args.pr)
         flow_repo = f"{pr.owner}/{pr.repo}"
         if args.flow:
@@ -5769,12 +5803,10 @@ def main() -> int:
             # The flow owns these: it answers outdated and addressed threads
             # itself (reply with the fixing SHA, then resolve), and it counts
             # rounds across all its reviewers, so it hands over what is left.
-            if cli_rereview_limit is None:
+            if not own_rereview_limit:
                 cli_rereview_limit = flow_mode.flow_cap(active_flow)
             args.resolve_outdated = False
             args.resolve_addressed_by_reply = False
-            if args.flow:
-                print(flow_mode.describe_flow(active_flow), file=sys.stderr)
         args.max_rereview_requests = effective_rereview_limit(cli_rereview_limit, prefs)
         if args.reset_reviewer:
             cleared = clear_reviewer_selection(pr)
@@ -6009,6 +6041,20 @@ def main() -> int:
             loop_request_times=recorded_request_times,
             push_review_waits=push_review_wait_times(pr, args.author),
         )
+        if active_flow is not None:
+            # Rounds left become a total for this PR here, where the requests
+            # already posted are first known.
+            try:
+                anchored = flow_mode.anchor_flow_cap(flow_repo, pr.number, len(rereviews))
+            except OSError as exc:
+                anchored = None
+                print(f"warning: could not anchor the flow's cap: {exc}", file=sys.stderr)
+            if anchored is not None:
+                active_flow = anchored
+                if not own_rereview_limit and flow_mode.flow_cap(anchored) is not None:
+                    args.max_rereview_requests = flow_mode.flow_cap(anchored)
+            if args.flow:
+                print(flow_mode.describe_flow(active_flow), file=sys.stderr)
         # One decision for the stderr warning, the JSON flag and the
         # `capped` outcome: cycle 0 is free; an actor-fallback count is an
         # upper bound and counts (post-#116 live test), but only when it
@@ -6325,6 +6371,11 @@ def main() -> int:
                 cap_reached=cap_reached,
             )
             likely_fixed_remaining = count_likely_fixed_remaining(remaining_states)
+            # For the flow hand-back: every still-open thread the agent marked
+            # fixed, with or without changed-file evidence. The flow resolves
+            # threads itself, so a fixed one is still open here.
+            marked_fixed_states = LIKELY_FIXED_FINDING_STATES | {"fixed_locally"}
+            fixed_open = sum(1 for st in remaining_states.values() if st in marked_fixed_states)
             outcome = args.outcome or _derive_outcome(
                 len(current_actionable_ids),
                 args.verification,
@@ -6461,7 +6512,12 @@ def main() -> int:
             # the sticky PR comment, chat gets a one-line pointer. stdout keeps
             # the full receipt only as the fail-open fallback (dry-run, or the
             # comment write failed) so a receipt can never be lost.
-            summary_block = metrics.format_run_summary(record, terminal=bool(args.record_run))
+            summary_block = metrics.format_run_summary(
+                record,
+                terminal=bool(args.record_run),
+                hand_back=active_flow is not None,
+                fixed_open=fixed_open,
+            )
             semantic_risk_block = metrics.format_semantic_risk_block(args.semantic_risk)
             suite_block = metrics.format_suite_block(verification_details)
             patterns_block = metrics.format_patterns_block(clusters)
@@ -6499,6 +6555,9 @@ def main() -> int:
                     "url": comments[0].get("url") if comments and isinstance(comments[0], dict) else None,
                     "carried": fingerprint in prior_fps,
                     "fix_induced": fingerprint in run_fix_induced,
+                    "likely_fixed": remaining_states.get(
+                        thread.get("id") if isinstance(thread.get("id"), str) else fingerprint
+                    ) in marked_fixed_states,
                 })
             findings_block = metrics.format_findings_block(findings_view)
 

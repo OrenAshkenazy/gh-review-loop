@@ -12,12 +12,16 @@ All notable changes to this project will be documented in this file. The format 
   the fetch then exits 3 with `stand_down` and `request_rereview.py` returns
   `status: stand_down` without posting, so the loop never starts by itself
   there. The workflow calls it with `--flow <name>`, which saves a per-PR flow
-  block that every later call reads: the cap the workflow hands over (rounds
-  it has left), `--verify-command` in place of the saved profile (no first-run
+  block that every later call reads: the rounds the workflow has left (added
+  to the requests already posted, since the cap is a total for the PR), `--verify-command` in place of the saved profile (no first-run
   question, the workflow's gate runs once), outdated and addressed threads left
   open for the workflow to answer, and the receipt printed in chat instead of
   posted on the PR. At the cap or a human call the agent stops without asking
-  and hands the open findings back. `--ignore-stand-down` is for an explicit
+  and hands the open findings back: the terminal receipt ends with a
+  `Hand-back:` line in place of `Next options:`, and threads fixed in the run
+  but still open are counted apart from the unfixed ones. `--fixed-finding`
+  now takes what the fetch shows (comment URL, `discussion_r<number>`, thread
+  id); it used to match only a fingerprint that is never printed. `--ignore-stand-down` is for an explicit
   ask; `--record-run` clears the block. `--reviewer-reviews-on-push` tells
   the loop the reviewer is a CI job that reviews every push: it waits for the
   push review and never posts a trigger comment (`ping_disabled` when none
