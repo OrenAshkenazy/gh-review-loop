@@ -42,6 +42,12 @@ def profile_required_for_repo(repo_full: str) -> bool:
     if find_active_run(repo_full) is None:
         return False
     try:
+        import flow_mode  # noqa: PLC0415
+        if flow_mode.flow_profile(flow_mode.flow_for_active_run(repo_full)) is not None:
+            return False  # the calling flow handed over its own verify command
+    except Exception:  # noqa: BLE001 — fail open like the rest of the gate
+        return False
+    try:
         import judge  # noqa: PLC0415
     except ImportError:
         return False

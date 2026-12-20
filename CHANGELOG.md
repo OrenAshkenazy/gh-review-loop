@@ -6,6 +6,27 @@ All notable changes to this project will be documented in this file. The format 
 
 ### Added
 
+- **Flow mode and stand-down: run the loop as a workflow's review step.** A
+  workflow that owns the PR (dev-flow, a `/goal` run) marks its worktree with
+  `flow_mode.py stand-down on --by <name>` (or `GH_REVIEW_LOOP_STAND_DOWN=1`);
+  the fetch then exits 3 with `stand_down` and `request_rereview.py` returns
+  `status: stand_down` without posting, so the loop never starts by itself
+  there. The workflow calls it with `--flow <name>`, which saves a per-PR flow
+  block that every later call reads: the rounds the workflow has left (added
+  to the requests already posted, since the cap is a total for the PR), `--verify-command` in place of the saved profile (no first-run
+  question, the workflow's gate runs once), outdated and addressed threads left
+  open for the workflow to answer, and the receipt printed in chat instead of
+  posted on the PR. At the cap or a human call the agent stops without asking
+  and hands the open findings back: the terminal receipt ends with a
+  `Hand-back:` line in place of `Next options:`, and threads fixed in the run
+  but still open are counted apart from the unfixed ones. `--fixed-finding`
+  now takes what the fetch shows (comment URL, `discussion_r<number>`, thread
+  id); it used to match only a fingerprint that is never printed. `--ignore-stand-down` is for an explicit
+  ask; `--record-run` clears the block. `--reviewer-reviews-on-push` tells
+  the loop the reviewer is a CI job that reviews every push: it waits for the
+  push review and never posts a trigger comment (`ping_disabled` when none
+  can be awaited), for repositories where the reviewer's mention starts a
+  different job.
 - **What each reviewer pass found (#124).** Every real fetch folds into one
   entry per session cycle: open findings, new ones, how many of the new sit
   on lines the loop changed (fix-induced) and how many do not, and the

@@ -27,6 +27,7 @@ import review_vendors
 import reviewer_resolver
 
 import loop_state  # noqa: E402 — sibling module, stdlib-only
+import flow_mode  # noqa: E402 — sibling module, stdlib-only
 
 
 # The vendor the loop may *suggest* (review_vendors.SUGGESTED_VENDOR). Never a
@@ -2397,6 +2398,14 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--ignore-stand-down",
+        action="store_true",
+        help=(
+            "Post even though this worktree stands down for a calling flow and the "
+            "PR has no flow block. Only when the person explicitly asked."
+        ),
+    )
+    parser.add_argument(
         "--no-cap-check",
         action="store_true",
         help="Skip the cap check. Only for callers that enforce the cap themselves.",
@@ -2442,6 +2451,22 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+
+    # A calling flow owns the PR: with no flow block for it, a stand-down
+    # means this request is an auto-start the flow did not ask for. With one,
+    # the cap the flow handed over applies unless the caller passed its own.
+    flow = flow_mode.load_flow(args.repo, args.pr)
+    if flow is None and not args.ignore_stand_down:
+        stand_down = flow_mode.stand_down_reason()
+        if stand_down:
+            _emit(
+                flow_mode.stand_down_payload(stand_down, repo=args.repo, pr=args.pr),
+                json_output=args.json_output,
+            )
+            return 0
+    if args.max_rereview_requests is None:
+        args.max_rereview_requests = flow_mode.flow_cap(flow)
+    args.never_ping = flow_mode.never_ping(flow)
     if args.reviewer_vendor:
         if not args.reviewer_login:
             print("error: --reviewer-vendor needs --reviewer-login.", file=sys.stderr)
@@ -2530,7 +2555,8 @@ def main(argv: list[str] | None = None) -> int:
                 _emit(already_reviewed_payload(args.repo, args.pr, reviewer, summary["head"]),
                       json_output=args.json_output)
                 return 0
-            if summary["reviews_on_push"] and summary["arrived_at"] and push_waits is not None:
+            reviews_on_push = summary["reviews_on_push"] or getattr(args, "never_ping", False)
+            if reviews_on_push and summary["arrived_at"] and push_waits is not None:
                 # The first request for a head always waits: right after a push
                 # the job's check may not exist yet. A retry waits only while
                 # the head's checks run and the wait is younger than the
@@ -2622,6 +2648,13 @@ def main(argv: list[str] | None = None) -> int:
             record_push_review_wait(args.repo, args.pr, reviewer, push_wait["head"], utc_now_iso())
             _emit(push_review_pending_payload(
                 args.repo, args.pr, reviewer, push_wait["head"], push_wait["arrived_at"],
+            ), json_output=args.json_output)
+            return 0
+        if getattr(args, "never_ping", False):
+            # The flow said the reviewer reviews every push; a mention would
+            # start whatever job the repository binds to it. Hand back instead.
+            _emit(flow_mode.ping_disabled_payload(
+                args.repo, args.pr, reviewer_login or "the reviewer", head,
             ), json_output=args.json_output)
             return 0
         payload = post_rereview(args.repo, args.pr, phrase, dry_run=args.dry_run)

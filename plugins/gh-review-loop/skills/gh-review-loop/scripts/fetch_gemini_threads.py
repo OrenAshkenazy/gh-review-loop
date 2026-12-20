@@ -44,6 +44,7 @@ from loop_state import (  # noqa: E402 — sibling module, stdlib-only
 )
 from loop_state import safe_int as _safe_int  # noqa: E402
 import loop_state  # noqa: E402
+import flow_mode  # noqa: E402 — sibling module, stdlib-only
 
 
 # There is no default reviewer. An unconfigured PR resolves to "none configured"
@@ -3093,7 +3094,7 @@ def clear_run_tracking(pr: PullRequest) -> None:
     def mutate(state: dict[str, Any]) -> None:
         entry = state.get(key)
         if isinstance(entry, dict):
-            for field in ("run", "render_baseline"):
+            for field in ("run", "render_baseline", flow_mode.FLOW_KEY):
                 entry.pop(field, None)
 
     mutate_sticky_state(mutate)
@@ -3647,6 +3648,31 @@ LIKELY_FIXED_FINDING_STATES = {
 }
 
 
+_DISCUSSION_ID_RE = re.compile(r"#discussion_r(\d+)")
+
+
+def finding_marker_aliases(thread: dict[str, Any]) -> set[str]:
+    """Other names ``--fixed-finding`` accepts for a thread besides its fingerprint.
+
+    The fingerprint is never printed, so an agent can only name a finding by
+    what the fetch shows: the thread id, or its first comment's URL, whose
+    ``discussion_r<number>`` anchor may be given whole or as the bare number.
+    """
+    aliases: set[str] = set()
+    thread_id = thread.get("id")
+    if isinstance(thread_id, str) and thread_id:
+        aliases.add(thread_id)
+    comments = _iter_comments(thread)
+    first = comments[0] if comments and isinstance(comments[0], dict) else {}
+    url = first.get("url")
+    if isinstance(url, str) and url:
+        aliases.add(url)
+        match = _DISCUSSION_ID_RE.search(url)
+        if match:
+            aliases.update({match.group(1), f"discussion_r{match.group(1)}"})
+    return aliases
+
+
 def classify_remaining_finding_states(
     threads: list[dict[str, Any]],
     *,
@@ -3670,7 +3696,11 @@ def classify_remaining_finding_states(
         fingerprint = finding_fingerprint(thread)
         path_val = thread.get("path")
         path = path_val if isinstance(path_val, str) else ""
-        fixed_by_marker = fingerprint in fixed_fingerprints or path in fixed_paths
+        fixed_by_marker = (
+            fingerprint in fixed_fingerprints
+            or path in fixed_paths
+            or bool(finding_marker_aliases(thread) & fixed_fingerprints)
+        )
         file_changed = path in changed_paths or path in fixed_paths
         thread_id = thread.get("id")
         result_key = thread_id if isinstance(thread_id, str) else fingerprint
@@ -5404,6 +5434,50 @@ def main() -> int:
         help="Do not call any GraphQL mutations; log intended writes to stderr instead.",
     )
     parser.add_argument(
+        "--flow",
+        default=None,
+        metavar="NAME",
+        help=(
+            "Run as the review step of a calling workflow (dev-flow, /goal). Saves a "
+            "flow block for this PR that every later call reads: the cap from "
+            "--max-rereview-requests, the verification from --verify-command, "
+            "outdated and addressed threads left open, the receipt printed instead "
+            "of posted. Also lifts a stand-down. --record-run clears it."
+        ),
+    )
+    parser.add_argument(
+        "--verify-command",
+        default=None,
+        help=(
+            "With --flow: the command that verifies each fix (for example the flow's "
+            "gate script with its arguments). Run without a shell from the repo root; "
+            "replaces the saved verification profile for this PR."
+        ),
+    )
+    parser.add_argument(
+        "--verify-timeout",
+        type=nonnegative_int,
+        default=None,
+        help="With --verify-command: its timeout in seconds (default 3600).",
+    )
+    parser.add_argument(
+        "--reviewer-reviews-on-push",
+        action="store_true",
+        help=(
+            "With --flow: the reviewer reviews every push by itself, so the loop never "
+            "posts a trigger comment and waits for the push review instead (for a "
+            "repository where the reviewer's mention starts a different job)."
+        ),
+    )
+    parser.add_argument(
+        "--ignore-stand-down",
+        action="store_true",
+        help=(
+            "Run even though this worktree stands down for a calling flow. Only when "
+            "the person explicitly asked for the loop here."
+        ),
+    )
+    parser.add_argument(
         "--judge-mode",
         choices=["off", "on_cycle", "on_complete", "once"],
         default=None,
@@ -5462,8 +5536,10 @@ def main() -> int:
         action="append",
         default=[],
         help=(
-            "Finding fingerprint the agent fixed locally. Repeatable; stored in "
-            "run tracking and used for terminal classification."
+            "A finding the agent fixed locally: its comment URL, the "
+            "discussion_r<number> in that URL (or the bare number), the thread "
+            "id, or the finding fingerprint. Repeatable; stored in run tracking "
+            "and used for terminal classification."
         ),
     )
     parser.add_argument(
@@ -5682,12 +5758,56 @@ def main() -> int:
         )
         return 0
 
+    if (
+        args.verify_command or args.verify_timeout is not None or args.reviewer_reviews_on_push
+    ) and not args.flow:
+        print(
+            "error: --verify-command, --verify-timeout and --reviewer-reviews-on-push need --flow NAME.",
+            file=sys.stderr,
+        )
+        return 1
+    active_flow: dict[str, Any] | None = None
     try:
         prefs = load_preferences_with_fallback()
-        args.max_rereview_requests = effective_rereview_limit(
-            args.max_rereview_requests, prefs
-        )
+        cli_rereview_limit = args.max_rereview_requests
+        # A cap passed without --flow is the caller's own total; one passed
+        # with --flow is the rounds the flow has left (anchored below).
+        own_rereview_limit = cli_rereview_limit is not None and not args.flow
         pr = resolve_pr(args.pr)
+        flow_repo = f"{pr.owner}/{pr.repo}"
+        if args.flow:
+            flow_mode.save_flow(
+                flow_repo,
+                pr.number,
+                name=args.flow,
+                max_rereview_requests=cli_rereview_limit,
+                verify_command=args.verify_command,
+                verify_timeout_seconds=args.verify_timeout,
+                reviewer_reviews_on_push=args.reviewer_reviews_on_push,
+            )
+        active_flow = flow_mode.load_flow(flow_repo, pr.number)
+        if (
+            active_flow is None
+            and not args.ignore_stand_down
+            and not (args.reset_reviewer or args.list_reviewers)
+        ):
+            stand_down = flow_mode.stand_down_reason()
+            if stand_down:
+                payload = flow_mode.stand_down_payload(stand_down, repo=flow_repo, pr=pr.number)
+                if args.format == "json":
+                    print(json.dumps(payload, indent=2, sort_keys=True))
+                else:
+                    print(color_loop_block(f"[loop] stand_down: {payload['message']}", enabled=color_enabled))
+                return flow_mode.STAND_DOWN_EXIT
+        if active_flow is not None:
+            # The flow owns these: it answers outdated and addressed threads
+            # itself (reply with the fixing SHA, then resolve), and it counts
+            # rounds across all its reviewers, so it hands over what is left.
+            if not own_rereview_limit:
+                cli_rereview_limit = flow_mode.flow_cap(active_flow)
+            args.resolve_outdated = False
+            args.resolve_addressed_by_reply = False
+        args.max_rereview_requests = effective_rereview_limit(cli_rereview_limit, prefs)
         if args.reset_reviewer:
             cleared = clear_reviewer_selection(pr)
             status = "cleared" if cleared else "not_set"
@@ -5921,6 +6041,20 @@ def main() -> int:
             loop_request_times=recorded_request_times,
             push_review_waits=push_review_wait_times(pr, args.author),
         )
+        if active_flow is not None:
+            # Rounds left become a total for this PR here, where the requests
+            # already posted are first known.
+            try:
+                anchored = flow_mode.anchor_flow_cap(flow_repo, pr.number, len(rereviews))
+            except OSError as exc:
+                anchored = None
+                print(f"warning: could not anchor the flow's cap: {exc}", file=sys.stderr)
+            if anchored is not None:
+                active_flow = anchored
+                if not own_rereview_limit and flow_mode.flow_cap(anchored) is not None:
+                    args.max_rereview_requests = flow_mode.flow_cap(anchored)
+            if args.flow:
+                print(flow_mode.describe_flow(active_flow), file=sys.stderr)
         # One decision for the stderr warning, the JSON flag and the
         # `capped` outcome: cycle 0 is free; an actor-fallback count is an
         # upper bound and counts (post-#116 live test), but only when it
@@ -6237,6 +6371,11 @@ def main() -> int:
                 cap_reached=cap_reached,
             )
             likely_fixed_remaining = count_likely_fixed_remaining(remaining_states)
+            # For the flow hand-back: every still-open thread the agent marked
+            # fixed, with or without changed-file evidence. The flow resolves
+            # threads itself, so a fixed one is still open here.
+            marked_fixed_states = LIKELY_FIXED_FINDING_STATES | {"fixed_locally"}
+            fixed_open = sum(1 for st in remaining_states.values() if st in marked_fixed_states)
             outcome = args.outcome or _derive_outcome(
                 len(current_actionable_ids),
                 args.verification,
@@ -6373,7 +6512,12 @@ def main() -> int:
             # the sticky PR comment, chat gets a one-line pointer. stdout keeps
             # the full receipt only as the fail-open fallback (dry-run, or the
             # comment write failed) so a receipt can never be lost.
-            summary_block = metrics.format_run_summary(record, terminal=bool(args.record_run))
+            summary_block = metrics.format_run_summary(
+                record,
+                terminal=bool(args.record_run),
+                hand_back=active_flow is not None,
+                fixed_open=fixed_open,
+            )
             semantic_risk_block = metrics.format_semantic_risk_block(args.semantic_risk)
             suite_block = metrics.format_suite_block(verification_details)
             patterns_block = metrics.format_patterns_block(clusters)
@@ -6411,11 +6555,16 @@ def main() -> int:
                     "url": comments[0].get("url") if comments and isinstance(comments[0], dict) else None,
                     "carried": fingerprint in prior_fps,
                     "fix_induced": fingerprint in run_fix_induced,
+                    "likely_fixed": remaining_states.get(
+                        thread.get("id") if isinstance(thread.get("id"), str) else fingerprint
+                    ) in marked_fixed_states,
                 })
             findings_block = metrics.format_findings_block(findings_view)
 
             receipt_url = None
-            if not args.dry_run:
+            # A calling flow keeps the PR to thread replies: no receipt comment,
+            # the full receipt prints below instead (the dry-run fallback path).
+            if not args.dry_run and active_flow is None:
                 receipt_status = "RUNNING" if not args.record_run else (
                     "DONE" if record.get("outcome") == "clean" else "STOPPED"
                 )
@@ -6527,10 +6676,11 @@ def main() -> int:
                 status=status,
                 sticky=sticky,
             )
+            receipt_dry_run = args.dry_run or active_flow is not None
             if sticky:
-                post_or_update_sticky_receipt(pr, receipt, dry_run=args.dry_run)
+                post_or_update_sticky_receipt(pr, receipt, dry_run=receipt_dry_run)
             else:
-                post_pr_comment(pr, receipt, dry_run=args.dry_run)
+                post_pr_comment(pr, receipt, dry_run=receipt_dry_run)
     except RuntimeError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -6570,7 +6720,7 @@ def main() -> int:
     # case: a decision exists, and its fallback wording is the final answer.
     profile_repo = canonical_repo_full(pull_request, pr)
     try:
-        saved_profile = load_profile_for_repo(profile_repo)
+        saved_profile = flow_mode.flow_profile(active_flow) or load_profile_for_repo(profile_repo)
     except Exception:  # pragma: no cover - load_profile_for_repo already swallows
         saved_profile = None
     profile_blocks_provisional = saved_profile is None
