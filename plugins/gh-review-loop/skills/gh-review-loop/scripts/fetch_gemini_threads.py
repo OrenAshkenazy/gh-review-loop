@@ -3672,6 +3672,31 @@ LIKELY_FIXED_FINDING_STATES = {
 }
 
 
+_DISCUSSION_ID_RE = re.compile(r"#discussion_r(\d+)")
+
+
+def finding_marker_aliases(thread: dict[str, Any]) -> set[str]:
+    """Other names ``--fixed-finding`` accepts for a thread besides its fingerprint.
+
+    The fingerprint is never printed, so an agent can only name a finding by
+    what the fetch shows: the thread id, or its first comment's URL, whose
+    ``discussion_r<number>`` anchor may be given whole or as the bare number.
+    """
+    aliases: set[str] = set()
+    thread_id = thread.get("id")
+    if isinstance(thread_id, str) and thread_id:
+        aliases.add(thread_id)
+    comments = _iter_comments(thread)
+    first = comments[0] if comments and isinstance(comments[0], dict) else {}
+    url = first.get("url")
+    if isinstance(url, str) and url:
+        aliases.add(url)
+        match = _DISCUSSION_ID_RE.search(url)
+        if match:
+            aliases.update({match.group(1), f"discussion_r{match.group(1)}"})
+    return aliases
+
+
 def classify_remaining_finding_states(
     threads: list[dict[str, Any]],
     *,
@@ -3695,7 +3720,11 @@ def classify_remaining_finding_states(
         fingerprint = finding_fingerprint(thread)
         path_val = thread.get("path")
         path = path_val if isinstance(path_val, str) else ""
-        fixed_by_marker = fingerprint in fixed_fingerprints or path in fixed_paths
+        fixed_by_marker = (
+            fingerprint in fixed_fingerprints
+            or path in fixed_paths
+            or bool(finding_marker_aliases(thread) & fixed_fingerprints)
+        )
         file_changed = path in changed_paths or path in fixed_paths
         thread_id = thread.get("id")
         result_key = thread_id if isinstance(thread_id, str) else fingerprint
@@ -5514,8 +5543,10 @@ def main() -> int:
         action="append",
         default=[],
         help=(
-            "Finding fingerprint the agent fixed locally. Repeatable; stored in "
-            "run tracking and used for terminal classification."
+            "A finding the agent fixed locally: its comment URL, the "
+            "discussion_r<number> in that URL (or the bare number), the thread "
+            "id, or the finding fingerprint. Repeatable; stored in run tracking "
+            "and used for terminal classification."
         ),
     )
     parser.add_argument(
@@ -6310,6 +6341,10 @@ def main() -> int:
                 cap_reached=cap_reached,
             )
             likely_fixed_remaining = count_likely_fixed_remaining(remaining_states)
+            # For the unattended hand-back: every still-open thread the agent
+            # marked fixed, with or without changed-file evidence.
+            marked_fixed_states = LIKELY_FIXED_FINDING_STATES | {"fixed_locally"}
+            fixed_open = sum(1 for st in remaining_states.values() if st in marked_fixed_states)
             outcome = args.outcome or _derive_outcome(
                 len(current_actionable_ids),
                 args.verification,
@@ -6447,7 +6482,10 @@ def main() -> int:
             # the full receipt only as the fail-open fallback (dry-run, or the
             # comment write failed) so a receipt can never be lost.
             summary_block = metrics.format_run_summary(
-                record, terminal=bool(args.record_run), unattended=args.unattended
+                record,
+                terminal=bool(args.record_run),
+                unattended=args.unattended,
+                fixed_open=fixed_open,
             )
             semantic_risk_block = metrics.format_semantic_risk_block(args.semantic_risk)
             suite_block = metrics.format_suite_block(verification_details)
@@ -6486,6 +6524,9 @@ def main() -> int:
                     "url": comments[0].get("url") if comments and isinstance(comments[0], dict) else None,
                     "carried": fingerprint in prior_fps,
                     "fix_induced": fingerprint in run_fix_induced,
+                    "likely_fixed": remaining_states.get(
+                        thread.get("id") if isinstance(thread.get("id"), str) else fingerprint
+                    ) in marked_fixed_states,
                 })
             findings_block = metrics.format_findings_block(findings_view)
 
@@ -6556,6 +6597,14 @@ def main() -> int:
                     print(color_loop_block(ci_block, enabled=color_enabled))
                 if churn_line:
                     print(color_loop_block(churn_line, enabled=color_enabled))
+                # An unattended caller reads stdout, not the PR comment: give
+                # it what it has to decide on, not only the pointer.
+                if args.unattended and args.record_run:
+                    hand_back = metrics.format_hand_back(record, fixed_open)
+                    if hand_back:
+                        print(color_loop_block(f"[loop] {hand_back}", enabled=color_enabled))
+                        if findings_block:
+                            print(findings_block)
             else:
                 print(color_loop_block(summary_block, enabled=color_enabled))
                 if judge_eval_requested(judge_status):

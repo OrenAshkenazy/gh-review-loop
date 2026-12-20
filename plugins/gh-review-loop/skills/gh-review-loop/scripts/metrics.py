@@ -606,22 +606,32 @@ def format_next_options(outcome: str, cap_reached: bool, needs_human: int) -> st
     return "\n".join(["Next options:"] + [f"{i}. {option}" for i, option in enumerate(options, 1)])
 
 
-def format_hand_back(record: dict[str, Any]) -> str:
+def format_hand_back(record: dict[str, Any], fixed_open: int = 0) -> str:
     """Terminal line of an unattended run that did not end clean.
 
     Replaces the ``Next options:`` menu: the loop asks nothing and raises no
     cap by itself; the findings still open go back to whoever called it.
+    ``fixed_open`` is how many of the open threads the agent marked fixed
+    (``--fixed-finding``): a thread the caller resolves itself stays open on
+    GitHub after its fix, and must not be handed back as unfixed work.
     """
     outcome = str(record.get("outcome", ""))
     if outcome == "clean":
         return ""
     remaining = _count(record.get("remaining_actionable"))
-    noun = "finding" if remaining == 1 else "findings"
+    fixed = min(_count(fixed_open), remaining)
+    noun = "thread" if remaining == 1 else "threads"
+    split = ""
+    if fixed:
+        split = (
+            f": {remaining - fixed} not fixed, {fixed} fixed in this run "
+            "(thread not resolved yet)"
+        )
     return (
         f"Hand-back: stopped as {outcome or 'unknown'} with {remaining} {noun} "
-        "still open (listed in the receipt's Findings). Unattended run: nothing "
-        "was asked and the cap was not raised. The caller decides what to do "
-        "with them."
+        f"still open on GitHub{split}; they are listed under Findings. "
+        "Unattended run: nothing was asked and the cap was not raised. The "
+        "caller decides what to do with them."
     )
 
 
@@ -847,7 +857,11 @@ def format_cap_note(record: dict[str, Any]) -> str:
 
 
 def format_run_summary(
-    record: dict[str, Any], *, terminal: bool = True, unattended: bool = False
+    record: dict[str, Any],
+    *,
+    terminal: bool = True,
+    unattended: bool = False,
+    fixed_open: int = 0,
 ) -> str:
     """Human-readable receipt for one loop run.
 
@@ -935,7 +949,7 @@ def format_run_summary(
         if unattended:
             # Nobody answers a menu in an unattended run: say what is left
             # and that the caller (a flow, or the user later) decides.
-            hand_back = format_hand_back(record)
+            hand_back = format_hand_back(record, fixed_open)
             if hand_back:
                 lines.append(hand_back)
         else:
@@ -999,6 +1013,8 @@ def format_findings_block(findings: list[dict[str, Any]]) -> str:
         tag = " · carried over from a prior cycle" if finding.get("carried") else ""
         if finding.get("fix_induced"):
             tag += " · on lines this loop changed"
+        if finding.get("likely_fixed"):
+            tag += " · fixed in this run, thread still open"
         lines.append(f"  {idx}. {loc} [{severity}]{tag}")
         url = finding.get("url")
         if url:

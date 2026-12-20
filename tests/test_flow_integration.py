@@ -148,7 +148,7 @@ class TestUnattendedTerminalSummary:
         out = metrics.format_run_summary(_record(), unattended=True)
         assert "Next options:" not in out
         assert "Bump cap" not in out
-        assert "Hand-back: stopped as capped with 3 findings still open" in out
+        assert "Hand-back: stopped as capped with 3 threads still open on GitHub;" in out
 
     def test_attended_run_keeps_its_options(self):
         out = metrics.format_run_summary(_record())
@@ -165,8 +165,61 @@ class TestUnattendedTerminalSummary:
         out = metrics.format_run_summary(_record(), terminal=False, unattended=True)
         assert "Hand-back" not in out
 
-    def test_one_finding_is_singular(self):
-        assert "1 finding still" in metrics.format_hand_back(_record(remaining_actionable=1))
+    def test_one_thread_is_singular(self):
+        assert "1 thread still" in metrics.format_hand_back(_record(remaining_actionable=1))
+
+    def test_fixed_threads_left_open_are_not_handed_back_as_unfixed(self):
+        # The flow resolves threads itself (--no-resolve-outdated), so a fixed
+        # thread is still open on GitHub when the run ends.
+        out = metrics.format_run_summary(_record(), unattended=True, fixed_open=1)
+        assert "3 threads still open on GitHub: 2 not fixed, 1 fixed in this run" in out
+
+    def test_fixed_count_never_exceeds_the_open_threads(self):
+        assert "0 not fixed, 3 fixed" in metrics.format_hand_back(_record(), fixed_open=9)
+
+    def test_findings_block_marks_a_fixed_open_thread(self):
+        block = metrics.format_findings_block([
+            {"path": "a.py", "line": 1, "severity": "medium", "likely_fixed": True},
+            {"path": "b.py", "line": 2, "severity": "medium"},
+        ])
+        lines = block.splitlines()
+        assert lines[1].endswith("fixed in this run, thread still open")
+        assert "fixed in this run" not in lines[2]
+
+
+class TestFixedFindingAcceptsWhatTheFetchPrints:
+    THREAD = {
+        "id": "PRRT_abc",
+        "path": "a.py",
+        "comments": {"nodes": [{
+            "body": "bug here",
+            "url": "https://github.com/o/r/pull/1#discussion_r4993333577",
+        }]},
+    }
+
+    def _state(self, marker):
+        states = fetch_gemini_threads.classify_remaining_finding_states(
+            [self.THREAD], fixed_fingerprints={marker}, fixed_paths=set(),
+            changed_paths=set(), prior_fingerprints=set(), judge_results={},
+            cap_reached=False,
+        )
+        return states["PRRT_abc"]
+
+    @pytest.mark.parametrize("marker", [
+        "4993333577",
+        "discussion_r4993333577",
+        "https://github.com/o/r/pull/1#discussion_r4993333577",
+        "PRRT_abc",
+    ])
+    def test_thread_ids_and_urls_mark_the_finding_fixed(self, marker):
+        assert self._state(marker) == "fixed_locally"
+
+    def test_fingerprint_still_works(self):
+        marker = fetch_gemini_threads.finding_fingerprint(self.THREAD)
+        assert self._state(marker) == "fixed_locally"
+
+    def test_another_threads_id_does_not(self):
+        assert self._state("4993333578") == "new_valid_actionable"
 
 
 class TestCallerCommand:
