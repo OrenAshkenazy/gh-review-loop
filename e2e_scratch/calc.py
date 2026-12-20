@@ -3,6 +3,8 @@
 
 def average(values):
     """Return the mean of ``values``; an empty list gives 0.0."""
+    if not values:
+        return 0.0
     return sum(values) / len(values)
 
 
