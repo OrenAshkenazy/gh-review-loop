@@ -22,7 +22,7 @@ The flow passes its settings on every call. Nothing below is saved between runs.
 | The flow decides | Pass |
 |---|---|
 | The run is its review step | `--requested` (both scripts) |
-| Fix rounds left | `--max-rereview-requests <rounds left>` (both scripts). One round is one push plus one re-review request. The flow keeps the count across its own reviewers; the loop only counts its own requests on this PR |
+| Fix rounds left | `--max-rereview-requests <total>` (both scripts), where total = the requests this loop already posted on the PR + the rounds left. The cap is a total for the PR, not an allowance for this call: read the posted count once, from the first fetch's `Re-review requests:` line (0 on a new PR), add the rounds left, and pass that same total on every call of this step. One round is one push plus one re-review request. The flow keeps the count across its own reviewers |
 | Nobody answers questions | `--unattended` on the fetch |
 | Reviewer | `--reviewer <login> --reviewer-source confirmed` (`references/reviewer-selection.md`) |
 | Verification | `--verify-command '<command>'` on the fetch, and run it with `run_profile.py <owner/repo> <repo_root> --command '<command>'` |
@@ -30,6 +30,6 @@ The flow passes its settings on every call. Nothing below is saved between runs.
 
 **`--unattended`.** Never ask and never raise the cap. Wherever this skill says to ask (the cap, a truncated sweep, an unclear finding, a reviewer or profile choice), take the stop instead. At the cap, or on any other stop, run `--record-run --unattended` with the outcome: the summary ends with a `Hand-back:` line in place of `Next options:`. Then give the caller the open findings from the receipt's `Findings` block (URL, file and line, severity) and stop. What happens to them is the flow's rule, not this loop's.
 
-**`--verify-command`.** The fetch prints the command and the exact `run_profile.py … --command` line in place of the profile blocks, and the first-run profile question is skipped: the edit gate does not wait for a saved profile during this run. The runner executes the command once from the repo root as one required check, without a shell, with a timeout of `--timeout` seconds (default 1800), and exits 1 when it fails. Feed its output to `--verification` and `--verification-details` as for a profile. No profile is saved or changed.
+**`--verify-command`.** It replaces the profile for this run, saved or not (SKILL.md's Verification Profile section says the same). The fetch prints the command and the exact `run_profile.py … --command` line in place of the profile blocks, and the first-run profile question is skipped: the edit gate does not wait for a saved profile during this run. The runner executes the command once from the repo root as one required check, without a shell, with a timeout of `--timeout` seconds (default 1800), and exits 1 when it fails. Feed its output to `--verification` and `--verification-details` as for a profile. No profile is saved or changed.
 
 A command that checks the committed head (a gate script that records a pass for the exact commit): commit first, then run it, then push. On a failure, fix in a new commit and run it again; never push a head the command did not pass on.

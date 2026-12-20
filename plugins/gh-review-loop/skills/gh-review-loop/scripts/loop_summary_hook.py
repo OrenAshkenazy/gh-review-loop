@@ -50,6 +50,11 @@ BACKSTOP_FLAGS = (
     "--no-resolve-outdated",
     "--no-resolve-addressed-by-reply",
     "--judge-mode", "off",
+    # The hook only ever summarizes a run that is already active, so the
+    # question a stand-down marker asks (may the loop start?) was answered
+    # when that run started. Without this the read-only summary of a run a
+    # flow asked for is refused and the hook repeats on every Stop.
+    "--requested",
 )
 
 

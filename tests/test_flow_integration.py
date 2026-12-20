@@ -112,6 +112,14 @@ class TestScriptsRefuseToStartUnderAMarker:
         fetch_gemini_threads.main()
         assert reached == [None]
 
+    def test_stop_hook_summary_of_an_active_run_is_let_through(self):
+        # The hook runs the fetch without the agent; a run that is already
+        # active was let through when it started, so its read-only summary
+        # must not be refused (and repeated on every Stop).
+        from loop_summary_hook import backstop_args
+
+        assert "--requested" in backstop_args("https://github.com/o/r/pull/7")
+
     def test_rereview_request_posts_nothing(self, repo, capsys):
         stand_down.marker_path().write_text("")
         code = request_rereview.main(["--repo", "o/r", "--pr", "1", "--json"])

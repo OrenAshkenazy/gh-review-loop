@@ -30,7 +30,7 @@ This file holds the every-cycle happy path. Read the referenced file **at the po
 | `references/ci-checks.md` | The fetch prints a `[loop] CI:` block (failing or pending head checks) |
 | `references/churn.md` | The fetch prints `[loop] Fix-induced:`, `[loop] churn:` or `[loop] Late findings:` |
 | `references/resume-and-recovery.md` | Re-invocation at the cap; new pushes after the loop stopped; resumed/compacted session |
-| `references/flow-integration.md` | A script prints `[loop] stand_down:`; a flow (a `/goal` run) calls the loop as its review step (`--requested`, `--unattended`, `--verify-command`) |
+| `references/flow-integration.md` | A script prints `[loop] stand_down:`; a flow calls the loop as its review step (`--requested`, `--unattended`, `--verify-command`) |
 | `references/variations.md` | Phrasing isn't the plain default loop (severity filters, audit-only, cap changes, judge modes, stats) |
 | `references/script-usage.md` | Any invocation not shown inline (wait catalog + outcome handling, discovery, read-only, dry-run, JSON, history) |
 
@@ -54,7 +54,7 @@ Bot reviewers are LLMs: fixing only the flagged sites of a pattern teaches the b
 
 ## Verification Profile
 
-Each repo can have a code-derived verification profile — the checks the verify step runs. **First run for a repo** (a `PreToolUse` hook blocks edits until a profile decision is saved): load `references/verification-profile.md` and run its detect → menu → save flow before any edit. **Subsequent runs**: no prompt — the fetch output ends with the profile intro and planned-verification blocks; relay the intro from there, then for `confirmed`/`customized` run `run_profile.py <owner/repo> <repo_root>` — never call the test runner directly — feeding its `verification` field into `--verification` and its JSON into `--verification-details`. Verify fails iff any `required` check fails or times out. On `skipped`/unknown, relay the fallback intro and use ad-hoc narrowest-meaningful checks.
+Each repo can have a code-derived verification profile — the checks the verify step runs. **First run for a repo** (a `PreToolUse` hook blocks edits until a profile decision is saved): load `references/verification-profile.md` and run its detect → menu → save flow before any edit. **Subsequent runs**: no prompt — the fetch output ends with the profile intro and planned-verification blocks; relay the intro from there, then for `confirmed`/`customized` run `run_profile.py <owner/repo> <repo_root>` — never call the test runner directly — feeding its `verification` field into `--verification` and its JSON into `--verification-details`. Verify fails iff any `required` check fails or times out. On `skipped`/unknown, relay the fallback intro and use ad-hoc narrowest-meaningful checks. **`--verify-command`** on the fetch replaces the profile for this run, saved or not: no detect/menu/save; run `run_profile.py … --command`.
 
 ## Receipts: per-cycle and terminal
 
@@ -101,12 +101,12 @@ At the cap still run cleanup, terminal classification, metrics, and the final su
 
 ## Workflow
 
-1. **Trigger by default after PR creation.** "Create the PR", "ship this", "run the review loop" all authorize the full loop. A `[loop] stand_down:` line means a flow owns this PR's review: stop silently (`references/flow-integration.md`).
+1. **Trigger by default after PR creation.** "Create the PR", "ship this", "run the review loop" all authorize the full loop. `[loop] stand_down:` → a flow owns this review: stop silently.
 2. **Resolve the PR** — given URL/number, else `gh pr view --json number,url,headRefName,baseRefName`. No PR → report the blocker.
 3. **Select the reviewer** (persisted → continue silently; else see Reviewer Selection).
 4. **Wait for the first review.** `reviewerSelection.auto_reviews: false` (Codex, Copilot, Claude) and no review activity → post the trigger via `request_rereview.py` first, then wait with `--after`; waiting without pinging burns the whole timeout. Activity already present → skip the wait and fetch. Timeout → say so; never invent feedback.
 5. **Check loop status** — count prior agent re-review requests; at or above the cap → Stopping Conditions.
-6. **Fetch, acknowledge, classify.** Default fetch (below). Summarize actionable findings grouped by file/behavior; none and `loopStatus.cleanBlockedBy` null → report clean and stop (set → not clean, see `references/reviewer-selection.md`). First run for the repo → profile decision NOW, before any edit (see Verification Profile), then relay the profile intro. Explanation requests get a reply draft, not a forced edit; conflicts or regression risk → stop and surface the tradeoff.
+6. **Fetch, acknowledge, classify.** Default fetch (below). Summarize actionable findings grouped by file/behavior; none and `loopStatus.cleanBlockedBy` null → report clean and stop (set → not clean, see `references/reviewer-selection.md`). First run for the repo (no `--verify-command`) → profile decision NOW, before any edit (see Verification Profile), then relay the profile intro. Explanation requests get a reply draft, not a forced edit; conflicts or regression risk → stop and surface the tradeoff.
 7. **Fix + verify.** Scoped to feedback; read before editing; each change traceable to a feedback cluster; sweep per Pattern → Sweep → Converge. Verify via the profile runner; checks can't run → report why.
 8. **Commit, push, re-review, wait, record.** Commit; `--cycle-summary` + relay pointer; push. Within the cap, post the re-review via `request_rereview.py --repo OWNER/REPO --pr N --expect-head "$(git rev-parse HEAD)" --json` (never hand-write the trigger: it also stamps the cycle boundary; a non-posting `status`: `review_pending` → wait `--after <pending_since>`; `already_reviewed_head`, `request_in_progress` → fetch; `head_mismatch` → confirm the push, retry once; `review_request_uncertain` → the POST may have landed: do not re-request; re-run in two minutes; `capped` → Stopping Condition 1; any other status (`uncountable_*`, `lock_unavailable`, `state_unwritable`, `unconfirmed_unreadable`, `review_request_rejected`, …) → stop and relay exactly), capturing `created_at` as `REREVIEW_AT` only from a posted result. Then wait — primary (runtimes with background-task completion notifications, e.g. Claude Code): a **background** Bash task, one turn per wait:
    ```bash
