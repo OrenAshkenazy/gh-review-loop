@@ -27,6 +27,7 @@ import review_vendors
 import reviewer_resolver
 
 import loop_state  # noqa: E402 — sibling module, stdlib-only
+import stand_down  # noqa: E402 — sibling module, stdlib-only
 
 
 # The vendor the loop may *suggest* (review_vendors.SUGGESTED_VENDOR). Never a
@@ -2356,6 +2357,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--repo", required=True, help="GitHub repository in OWNER/REPO format.")
     parser.add_argument("--pr", required=True, type=positive_pr, help="Positive PR number.")
     parser.add_argument(
+        "--requested",
+        action="store_true",
+        help=(
+            "This run was asked for by name (the user, or a flow as its review "
+            "step). Needed only while a stand-down marker is active."
+        ),
+    )
+    parser.add_argument(
         "--phrase",
         default=None,
         help=(
@@ -2442,6 +2451,16 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    if not args.requested:
+        stand_down_source = stand_down.active_source()
+        if stand_down_source:
+            message = stand_down.refusal(stand_down_source)
+            if args.json_output:
+                payload = {"status": "stand_down", "posted": False, "message": message}
+                print(json.dumps(payload, indent=2, sort_keys=True))
+            else:
+                print(message)
+            return 0
     if args.reviewer_vendor:
         if not args.reviewer_login:
             print("error: --reviewer-vendor needs --reviewer-login.", file=sys.stderr)

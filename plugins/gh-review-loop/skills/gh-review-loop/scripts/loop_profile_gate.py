@@ -36,10 +36,16 @@ from hook_runtime import load_hook_payload, tool_name  # noqa: E402
 def profile_required_for_repo(repo_full: str) -> bool:
     """True when an edit should be blocked pending a profile decision.
 
-    Requires an active loop for the repo and no saved profile. Fails open
+    Requires an active loop for the repo, no saved profile, and no verify
+    command passed by the caller for this run. Fails open
     (returns False) if the judge module can't be imported.
     """
-    if find_active_run(repo_full) is None:
+    active = find_active_run(repo_full)
+    if active is None:
+        return False
+    # The caller passed its own verification command for this run
+    # (fetch --verify-command): the strategy is already fixed.
+    if active[1].get("verify_command"):
         return False
     try:
         import judge  # noqa: PLC0415

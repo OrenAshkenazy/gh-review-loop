@@ -528,8 +528,39 @@ def resolve_changed_files(repo_root: Path | str, base: str | None = None) -> lis
     return None
 
 
+_USAGE = (
+    "usage: run_profile.py <owner/repo> <repo_root> [--base <ref>] "
+    "[--command <command> [--timeout <seconds>]]"
+)
+# A caller's command is usually a whole gate (lint, tests, scanners), so it
+# gets more room than one profile check's 300 seconds.
+CALLER_COMMAND_TIMEOUT_SECONDS = 1800
+
+
+def _take_option(args: list[str], name: str) -> tuple[str | None, bool]:
+    """Remove ``name <value>`` from ``args``; (value, ok). ok is False when the value is missing."""
+    if name not in args:
+        return None, True
+    index = args.index(name)
+    if index + 1 >= len(args):
+        return None, False
+    value = args[index + 1]
+    del args[index:index + 2]
+    return value, True
+
+
+def caller_command_profile(command: str, timeout: int) -> dict[str, Any]:
+    """A one-check profile for a command the caller passed with ``--command``."""
+    return {
+        "source": "caller_command",
+        "working_directory": ".",
+        "timeout_seconds": timeout,
+        "checks": [{"name": "caller command", "command": command, "required": True}],
+    }
+
+
 def main(argv: list[str]) -> int:
-    """CLI: run_profile.py <owner/repo> <repo_root> [--base <ref>].
+    """CLI: run_profile.py <owner/repo> <repo_root> [--base <ref>] [--command <command>].
 
     Loads the saved profile for the repo, runs it, prints to_details() JSON,
     and exits 0 if verification passed / 1 if it failed. A missing, skipped,
@@ -538,20 +569,34 @@ def main(argv: list[str]) -> int:
     applies to the changed files. ``--base`` names the ref the PR is compared
     with for ``scope: "changed"`` checks; without it the PR's base branch is
     asked of ``gh``.
+
+    ``--command`` runs that one command instead of the saved profile, as a
+    single required check from ``repo_root``, with no shell (``shlex``) and a
+    timeout of ``--timeout`` seconds (default 1800). Nothing is saved: the
+    command is the caller's, for this call only.
     """
     args = list(argv[1:])
-    base = None
-    if "--base" in args:
-        index = args.index("--base")
-        if index + 1 >= len(args):
-            print("usage: run_profile.py <owner/repo> <repo_root> [--base <ref>]", file=sys.stderr)
-            return 2
-        base = args[index + 1]
-        del args[index:index + 2]
-    if len(args) < 2:
-        print("usage: run_profile.py <owner/repo> <repo_root> [--base <ref>]", file=sys.stderr)
+    base, ok_base = _take_option(args, "--base")
+    command, ok_command = _take_option(args, "--command")
+    timeout_text, ok_timeout = _take_option(args, "--timeout")
+    if not (ok_base and ok_command and ok_timeout) or len(args) < 2:
+        print(_USAGE, file=sys.stderr)
         return 2
     repo, repo_root = args[0], args[1]
+    if command is not None:
+        try:
+            timeout = int(timeout_text) if timeout_text is not None else CALLER_COMMAND_TIMEOUT_SECONDS
+        except ValueError:
+            timeout = 0
+        if timeout <= 0 or not command.strip():
+            print(_USAGE, file=sys.stderr)
+            return 2
+        result = run_profile(caller_command_profile(command, timeout), repo_root)
+        print(json.dumps(result.to_details(), indent=2))
+        return 1 if result.verification == "failed" else 0
+    if timeout_text is not None:
+        print(_USAGE, file=sys.stderr)
+        return 2
     try:
         from judge import get_profile  # noqa: PLC0415
     except ImportError:

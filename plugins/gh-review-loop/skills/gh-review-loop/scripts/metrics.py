@@ -606,6 +606,39 @@ def format_next_options(outcome: str, cap_reached: bool, needs_human: int) -> st
     return "\n".join(["Next options:"] + [f"{i}. {option}" for i, option in enumerate(options, 1)])
 
 
+def format_hand_back(record: dict[str, Any]) -> str:
+    """Terminal line of an unattended run that did not end clean.
+
+    Replaces the ``Next options:`` menu: the loop asks nothing and raises no
+    cap by itself; the findings still open go back to whoever called it.
+    """
+    outcome = str(record.get("outcome", ""))
+    if outcome == "clean":
+        return ""
+    remaining = _count(record.get("remaining_actionable"))
+    noun = "finding" if remaining == 1 else "findings"
+    return (
+        f"Hand-back: stopped as {outcome or 'unknown'} with {remaining} {noun} "
+        "still open (listed in the receipt's Findings). Unattended run: nothing "
+        "was asked and the cap was not raised. The caller decides what to do "
+        "with them."
+    )
+
+
+def format_caller_command_block(command: str, repo: str, *, script: str) -> str:
+    """Profile-intro stand-in when the caller passed its own verify command."""
+    import shlex  # noqa: PLC0415
+
+    return (
+        f"[loop] Verification: the caller's command for this run, not a saved "
+        f"profile for {repo}.\n"
+        f"  {command}\n"
+        "Run it through the profile runner, from the repo root, and feed its "
+        "output to --verification / --verification-details:\n"
+        f'  python3 "{script}" {repo} . --command {shlex.quote(command)}'
+    )
+
+
 def format_semantic_risk_block(changes: list[str] | None) -> str:
     """Render an explicit manual/heuristic semantic-risk note."""
     if not isinstance(changes, list):
@@ -813,7 +846,9 @@ def format_cap_note(record: dict[str, Any]) -> str:
     )
 
 
-def format_run_summary(record: dict[str, Any], *, terminal: bool = True) -> str:
+def format_run_summary(
+    record: dict[str, Any], *, terminal: bool = True, unattended: bool = False
+) -> str:
     """Human-readable receipt for one loop run.
 
     A receipt, not a dashboard: a small fixed core, plus optional lines that
@@ -897,13 +932,20 @@ def format_run_summary(record: dict[str, Any], *, terminal: bool = True) -> str:
         cap_note = format_cap_note(record)
         if cap_note:
             lines.append(cap_note)
-        options = format_next_options(
-            record.get("outcome", ""),
-            record.get("cycles_used", 0) >= record.get("cycle_cap", 0),
-            record.get("needs_human", 0),
-        )
-        if options:
-            lines.extend(options.splitlines())
+        if unattended:
+            # Nobody answers a menu in an unattended run: say what is left
+            # and that the caller (a flow, or the user later) decides.
+            hand_back = format_hand_back(record)
+            if hand_back:
+                lines.append(hand_back)
+        else:
+            options = format_next_options(
+                record.get("outcome", ""),
+                record.get("cycles_used", 0) >= record.get("cycle_cap", 0),
+                record.get("needs_human", 0),
+            )
+            if options:
+                lines.extend(options.splitlines())
     return "\n".join(lines)
 
 

@@ -44,6 +44,7 @@ from loop_state import (  # noqa: E402 — sibling module, stdlib-only
 )
 from loop_state import safe_int as _safe_int  # noqa: E402
 import loop_state  # noqa: E402
+import stand_down  # noqa: E402 — sibling module, stdlib-only
 
 
 # There is no default reviewer. An unconfigured PR resolves to "none configured"
@@ -2994,6 +2995,30 @@ def update_run_tracking(
         )
 
 
+def set_run_verify_command(pr: PullRequest, command: str | None) -> None:
+    """Record (or clear) the caller's verification command on the PR's run.
+
+    The command arrives as a flag on every fetch; this copy exists only so the
+    edit gate, a separate hook process, can see that this run has a way to
+    verify and must not wait for a saved profile. A fetch without the flag
+    clears it, and ``--record-run`` drops it with the rest of the run.
+    """
+    key = _state_key(pr)
+    command = command.strip() if isinstance(command, str) else ""
+
+    def mutate(state: dict[str, Any]) -> None:
+        entry = state.get(key)
+        run = entry.get("run") if isinstance(entry, dict) else None
+        if not isinstance(run, dict):
+            return
+        if command:
+            run["verify_command"] = command
+        else:
+            run.pop("verify_command", None)
+
+    mutate_sticky_state(mutate)
+
+
 def _update_run_tracking_in(
     state: dict[str, Any],
     key: str,
@@ -5297,6 +5322,33 @@ def main() -> int:
         help="Do not resolve outdated reviewer threads; use for read-only inspection.",
     )
     parser.add_argument(
+        "--requested",
+        action="store_true",
+        help=(
+            "This run was asked for by name: by the user, or by a flow as its "
+            "review step. Needed only while a stand-down marker is active "
+            "(see stand_down.py); without it the script then refuses to start."
+        ),
+    )
+    parser.add_argument(
+        "--unattended",
+        action="store_true",
+        help=(
+            "Nobody is there to answer. The terminal summary hands the open "
+            "findings back to the caller instead of offering next options."
+        ),
+    )
+    parser.add_argument(
+        "--verify-command",
+        default=None,
+        metavar="COMMAND",
+        help=(
+            "The caller's own verification command for this run, used instead "
+            "of a saved profile (run it with run_profile.py --command). It "
+            "clears the first-run profile gate for this run only."
+        ),
+    )
+    parser.add_argument(
         "--max-rereview-requests",
         type=nonnegative_int,
         default=None,
@@ -5682,6 +5734,19 @@ def main() -> int:
         )
         return 0
 
+    if not args.requested:
+        stand_down_source = stand_down.active_source()
+        if stand_down_source:
+            if args.format == "json":
+                print(json.dumps({"standDown": {"source": stand_down_source}}, indent=2))
+            else:
+                print(
+                    color_loop_block(
+                        stand_down.refusal(stand_down_source), enabled=color_enabled
+                    )
+                )
+            return 0
+
     try:
         prefs = load_preferences_with_fallback()
         args.max_rereview_requests = effective_rereview_limit(
@@ -6004,6 +6069,14 @@ def main() -> int:
                 )
             except OSError as exc:
                 print(f"warning: could not update run tracking: {exc}", file=sys.stderr)
+            if not args.cycle_summary:
+                try:
+                    set_run_verify_command(pr, args.verify_command)
+                except OSError as exc:
+                    print(
+                        f"warning: could not record the verify command: {exc}",
+                        file=sys.stderr,
+                    )
         if args.min_severity or args.drop_unknown_severity:
             before = len(threads)
             threads = filter_by_min_severity(
@@ -6373,7 +6446,9 @@ def main() -> int:
             # the sticky PR comment, chat gets a one-line pointer. stdout keeps
             # the full receipt only as the fail-open fallback (dry-run, or the
             # comment write failed) so a receipt can never be lost.
-            summary_block = metrics.format_run_summary(record, terminal=bool(args.record_run))
+            summary_block = metrics.format_run_summary(
+                record, terminal=bool(args.record_run), unattended=args.unattended
+            )
             semantic_risk_block = metrics.format_semantic_risk_block(args.semantic_risk)
             suite_block = metrics.format_suite_block(verification_details)
             patterns_block = metrics.format_patterns_block(clusters)
@@ -6573,8 +6648,16 @@ def main() -> int:
         saved_profile = load_profile_for_repo(profile_repo)
     except Exception:  # pragma: no cover - load_profile_for_repo already swallows
         saved_profile = None
-    profile_blocks_provisional = saved_profile is None
-    if profile_blocks_provisional:
+    caller_command = (args.verify_command or "").strip()
+    profile_blocks_provisional = saved_profile is None and not caller_command
+    if caller_command:
+        profile_intro_block = metrics.format_caller_command_block(
+            caller_command,
+            profile_repo,
+            script=str(Path(__file__).resolve().with_name("run_profile.py")),
+        )
+        planned_verification_block = ""
+    elif profile_blocks_provisional:
         profile_intro_block = metrics.format_pending_profile_block(
             profile_repo, script=str(Path(__file__).resolve())
         )
