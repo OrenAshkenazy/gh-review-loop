@@ -38,7 +38,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
-from loop_state import find_active_run, load_sticky_state, mutate_sticky_state  # noqa: E402
+from loop_state import active_runs, load_sticky_state, mutate_sticky_state  # noqa: E402
 
 STAND_DOWN_ENV = "GH_REVIEW_LOOP_STAND_DOWN"
 STAND_DOWN_FILE = "gh-review-loop-stand-down"
@@ -235,10 +235,13 @@ def clear_flow(repo: str, pr: int) -> None:
     mutate_sticky_state(mutate)
 
 
-def flow_for_active_run(repo: str) -> dict[str, Any] | None:
-    """The flow block of the repo's active loop (what the hooks and runner see)."""
-    active = find_active_run(repo)
-    return load_flow(repo, active[0]) if active is not None else None
+def active_flow_profiles(repo: str) -> dict[int, dict[str, Any] | None]:
+    """Each active loop's PR and the profile its flow handed over, or None.
+
+    For callers that know the repo but not the PR. More than one entry means
+    the caller cannot tell which loop it serves.
+    """
+    return {number: flow_profile(load_flow(repo, number)) for number, _ in active_runs(repo)}
 
 
 def flow_cap(flow: dict[str, Any] | None) -> int | None:

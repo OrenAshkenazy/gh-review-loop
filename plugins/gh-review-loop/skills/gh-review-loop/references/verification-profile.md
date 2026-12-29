@@ -23,7 +23,7 @@ A `PreToolUse` hook blocks edits until a profile decision is saved. After fetchi
 
 ## Gate semantics
 
-Verify fails iff any `required` check fails or times out (the check's own `timeout_seconds`, else the profile's). Route all verification through `run_profile.py` when a profile is confirmed — never call the test runner directly; the runner times checks, captures structured output, and sets the exit code. Pass `--base origin/<baseRefName>` when you know the PR's base; without it the runner asks `gh`. On `skipped`/unknown profiles, relay the fallback intro and use ad-hoc narrowest-meaningful checks.
+Verify fails iff any `required` check fails or times out (the check's own `timeout_seconds`, else the profile's). Route all verification through `run_profile.py` when a profile is confirmed — never call the test runner directly; the runner times checks, captures structured output, and sets the exit code. Always pass `--pr <number>`. Pass `--base origin/<baseRefName>` when you know the PR's base; without it the runner asks `gh`. On `skipped`/unknown profiles, relay the fallback intro and use ad-hoc narrowest-meaningful checks.
 
 A changed-code check no changed file reaches is `skipped`, not passed. When every check is, the run is `verification: "skipped"` with a `reason`: nothing was verified, so use ad-hoc checks for what did change (SQL, shell, docs) and record `--verification skipped`. A `reason` on a passed run means the changes were unknown and the checks ran on everything.
 

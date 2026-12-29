@@ -550,20 +550,20 @@ def any_active_run() -> bool:
     return False
 
 
-def find_active_run(repo_full: str) -> tuple[int, dict[str, Any]] | None:
-    """Return ``(pr_number, run)`` for the active Gemini loop in ``repo_full``.
+def active_runs(repo_full: str) -> list[tuple[int, dict[str, Any]]]:
+    """``(pr_number, run)`` for every active loop in ``repo_full``, oldest first.
 
     A loop is "active" once a cycle has accumulated into its ``run`` block
     (signalled by ``started_at``); ``--record-run`` clears that block, so a
     recorded/never-started loop reads as inactive. This is the cheap,
     network-free gate the loop hooks use to decide whether to spend a GitHub
-    fetch on a summary, so it only reads local state. If several PRs in the
-    repo look active, the most recently started one wins.
+    fetch on a summary, so it only reads local state. Several can be active at
+    once: each worktree of the repo can run a loop on its own PR.
     """
     candidates: list[tuple[str, int, dict[str, Any]]] = []
     state = load_sticky_state()
     if not isinstance(state, dict):
-        return None
+        return []
     for key, entry in state.items():
         prefix, sep, suffix = key.rpartition("#")
         if not sep or prefix != repo_full:
@@ -574,17 +574,23 @@ def find_active_run(repo_full: str) -> tuple[int, dict[str, Any]] | None:
             continue
         run = entry.get("run") if isinstance(entry, dict) else None
         # Active = bumped update_seq under current code (see any_active_run);
-        # a started_at-only run is legacy cruft and is skipped. Order by
-        # started_at so the most recently begun loop wins when several qualify.
+        # a started_at-only run is legacy cruft and is skipped.
         if isinstance(run, dict) and safe_int(run.get("update_seq")) > 0:
             # str() the sort key so a corrupted non-str started_at can't
             # TypeError when sorting candidates of mixed types.
             candidates.append((str(run.get("started_at", "")), number, run))
-    if not candidates:
-        return None
     candidates.sort(key=lambda c: c[0])
-    _, number, run = candidates[-1]
-    return number, run
+    return [(number, run) for _, number, run in candidates]
+
+
+def find_active_run(repo_full: str) -> tuple[int, dict[str, Any]] | None:
+    """The most recently started active loop in ``repo_full``, or None.
+
+    Only for callers that cannot know their PR: the newest loop may belong to
+    another worktree.
+    """
+    runs = active_runs(repo_full)
+    return runs[-1] if runs else None
 
 
 def summary_is_stale(run: dict[str, Any]) -> bool:

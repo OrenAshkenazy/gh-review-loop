@@ -38,7 +38,7 @@ python3 "$GGRL_PLUGIN_ROOT/skills/gh-review-loop/scripts/fetch_gemini_threads.py
 
 ## How the agent runs a flow-mode loop
 
-- Same workflow as SKILL.md: fetch, fix, verify, commit, push, re-review, wait, record. Verify with `run_profile.py <owner/repo> <repo_root>` as always; it picks up the flow's command.
+- Same workflow as SKILL.md: fetch, fix, verify, commit, push, re-review, wait, record. Verify with `run_profile.py <owner/repo> <repo_root> --pr <number>`; it picks up the flow's command for that PR. Always pass `--pr`: another worktree of the repo can have its own loop running, and without it the runner exits 2 rather than guess whose checks to run.
 - **Commit before verifying** when the flow's command records a pass for the exact commit (a gate behind a push guard): fix, commit, verify, then push that commit; a fix to the fix is a new commit and a new verify. Run a verify that can outlast a foreground call in the background.
 - `ping_disabled` is a stop: hand back, never post the mention yourself.
 - **Never ask.** The flow is unattended or asks its own questions. At the cap with findings still open, or on a human-decision finding, stop without asking: `--record-run --outcome capped` (or `human`), then hand back to the flow what that call prints: the `[loop] Summary`, its `Hand-back:` line (in place of `Next options:`) and `Findings`. Mark each fix with `--fixed-finding <comment URL>` in that call: its thread is still open, and the line then counts it apart from the unfixed ones (`· fixed in this run, thread still open`). The flow parks or decides them.
