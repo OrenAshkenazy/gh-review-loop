@@ -168,6 +168,11 @@ All notable changes to this project will be documented in this file. The format 
   Without `--pr`, it exits 2 when several loops are active and one has a flow
   command. The first-run edit gate no longer blocks a flow's PR because a
   newer loop has no profile.
+- **Verification no longer falls back to other checks when it can't tell.**
+  With an unreadable `state.json`, `run_profile.py` ran the repo's saved
+  profile and could pass without the flow's own command. It now exits 2 and
+  runs nothing. The check for several active loops also ignores the letter
+  case of the repo name.
 - **The Stop hook no longer resolves review threads.** The hook that prints
   a missed cycle summary ran the fetch with its defaults, and the fetch
   resolves outdated and addressed-by-reply threads by default. So the end of
