@@ -228,6 +228,33 @@ class TestTwoActiveLoopsInOneRepo:
         assert self._run(tmp_path, *extra) == 2
         assert "usage:" in capsys.readouterr().err
 
+    def test_repo_letter_case_does_not_hide_the_other_loops(self, tmp_path, capsys):
+        judge.save_profile("o/r", source="confirmed",
+                           checks=[{"name": "saved", "command": self.PASS, "required": True}])
+        flow_mode.save_flow("o/r", 7, name="dev-flow", verify_command=self.FAIL)
+        assert run_profile.main(["run_profile.py", "O/R", str(tmp_path)]) == 2
+        assert "--pr" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("extra", [["--pr", "7"], []])
+    @pytest.mark.parametrize("content", [b'{"o/r#7": {"run"', b"[]", b"\xff\xfe"])
+    def test_unreadable_state_is_refused_not_verified_with_the_saved_profile(
+        self, state, tmp_path, capsys, content, extra
+    ):
+        judge.save_profile("o/r", source="confirmed",
+                           checks=[{"name": "saved", "command": self.PASS, "required": True}])
+        (state / "state.json").write_bytes(content)
+        assert self._run(tmp_path, *extra) == 2
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "state.json" in captured.err
+
+    def test_no_state_file_still_runs_the_saved_profile(self, state, tmp_path, capsys):
+        judge.save_profile("o/r", source="confirmed",
+                           checks=[{"name": "saved", "command": self.PASS, "required": True}])
+        (state / "state.json").unlink()
+        assert self._run(tmp_path, "--pr", "7") == 0
+        assert json.loads(capsys.readouterr().out)["verification"] == "passed"
+
     def test_edit_gate_does_not_block_the_flow_pr_because_of_a_newer_loop(self):
         # The hook knows the repo, not the PR, so it can only fail open.
         flow_mode.save_flow("o/r", 7, name="dev-flow", verify_command=self.PASS)

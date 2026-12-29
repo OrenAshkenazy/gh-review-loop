@@ -146,19 +146,34 @@ def sticky_state_path() -> Path:
     return state_dir() / "state.json"
 
 
-def load_sticky_state() -> dict[str, Any]:
+def _read_sticky_state() -> dict[str, Any] | None:
+    """The state, ``{}`` when there is no file yet, None when it can't be read."""
     path = sticky_state_path()
     if not path.exists():
         return {}
     try:
         data = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
-        return {}
+    except (OSError, ValueError):  # ValueError: bad JSON or bad encoding
+        return None
     # state.json must be a JSON object. A valid-but-non-dict payload (a list or
     # scalar from corruption or hand-editing) would crash callers that do
     # .values()/.items() on the result. Guard centrally here so every caller —
     # any_active_run, find_active_run, and the rest — is safe.
-    return data if isinstance(data, dict) else {}
+    return data if isinstance(data, dict) else None
+
+
+def load_sticky_state() -> dict[str, Any]:
+    """The state, empty when it is missing or unreadable, so readers never crash."""
+    return _read_sticky_state() or {}
+
+
+def sticky_state_unreadable() -> bool:
+    """True when state.json exists but holds nothing usable.
+
+    ``load_sticky_state`` reads that as empty. A caller for which "no entry"
+    and "can't tell" lead to different actions asks here first.
+    """
+    return _read_sticky_state() is None
 
 
 def save_sticky_state(state: dict[str, Any]) -> None:
@@ -566,7 +581,7 @@ def active_runs(repo_full: str) -> list[tuple[int, dict[str, Any]]]:
         return []
     for key, entry in state.items():
         prefix, sep, suffix = key.rpartition("#")
-        if not sep or prefix != repo_full:
+        if not sep or prefix.casefold() != repo_full.casefold():
             continue
         try:
             number = int(suffix)

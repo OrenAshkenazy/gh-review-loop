@@ -545,7 +545,8 @@ def main(argv: list[str]) -> int:
     ``--pr`` names the PR being verified, so a calling flow's command is the
     one handed over for that PR. Without it, exits 2 when several loops are
     active in the repo and one has a flow command: running another PR's
-    checks would report a false pass.
+    checks would report a false pass. Exits 2 for the same reason when the
+    loop's state file can't be read, since a flow's command may be in it.
     """
     args = list(argv[1:])
     options: dict[str, str] = {}
@@ -572,6 +573,13 @@ def main(argv: list[str]) -> int:
     # A calling flow's own command replaces the saved profile for its PR.
     try:
         import flow_mode  # noqa: PLC0415
+        from loop_state import sticky_state_path, sticky_state_unreadable  # noqa: PLC0415
+        if sticky_state_unreadable():
+            print(f"run_profile.py: can't read {sticky_state_path()}, so a calling flow's verify "
+                  "command may be lost. Nothing was run. Start the loop's fetch again (a flow: "
+                  "with its --flow settings), which rewrites the file, then verify.",
+                  file=sys.stderr)
+            return 2
         if pr is not None:
             profile = flow_mode.flow_profile(flow_mode.load_flow(repo, int(pr)))
         else:
@@ -583,8 +591,10 @@ def main(argv: list[str]) -> int:
                       "the PR being verified.", file=sys.stderr)
                 return 2
             profile = next(iter(by_pr.values()), None)
-    except Exception:  # noqa: BLE001 — a broken state file must not stop verify
-        profile = None
+    except Exception as error:  # noqa: BLE001 — never fall back to other checks
+        print(f"run_profile.py: could not look up the flow's verify command ({error!r}). "
+              "Nothing was run.", file=sys.stderr)
+        return 2
     if profile is None:
         profile = get_profile(repo)
     if (
