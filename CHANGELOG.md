@@ -161,6 +161,13 @@ All notable changes to this project will be documented in this file. The format 
 
 ### Fixed
 
+- **Two loops in one repo no longer run each other's checks.** In flow mode,
+  `run_profile.py` took the verify command of the repo's newest active loop,
+  so a loop in another worktree could pass on the wrong PR's checks or skip
+  its own. It now takes `--pr <number>` and reads that PR's flow block.
+  Without `--pr`, it exits 2 when several loops are active and one has a flow
+  command. The first-run edit gate no longer blocks a flow's PR because a
+  newer loop has no profile.
 - **The Stop hook no longer resolves review threads.** The hook that prints
   a missed cycle summary ran the fetch with its defaults, and the fetch
   resolves outdated and addressed-by-reply threads by default. So the end of

@@ -528,8 +528,11 @@ def resolve_changed_files(repo_root: Path | str, base: str | None = None) -> lis
     return None
 
 
+USAGE = "usage: run_profile.py <owner/repo> <repo_root> [--pr <number>] [--base <ref>]"
+
+
 def main(argv: list[str]) -> int:
-    """CLI: run_profile.py <owner/repo> <repo_root> [--base <ref>].
+    """CLI: run_profile.py <owner/repo> <repo_root> [--pr <number>] [--base <ref>].
 
     Loads the saved profile for the repo, runs it, prints to_details() JSON,
     and exits 0 if verification passed / 1 if it failed. A missing, skipped,
@@ -538,18 +541,26 @@ def main(argv: list[str]) -> int:
     applies to the changed files. ``--base`` names the ref the PR is compared
     with for ``scope: "changed"`` checks; without it the PR's base branch is
     asked of ``gh``.
+
+    ``--pr`` names the PR being verified, so a calling flow's command is the
+    one handed over for that PR. Without it, exits 2 when several loops are
+    active in the repo and one has a flow command: running another PR's
+    checks would report a false pass.
     """
     args = list(argv[1:])
-    base = None
-    if "--base" in args:
-        index = args.index("--base")
-        if index + 1 >= len(args):
-            print("usage: run_profile.py <owner/repo> <repo_root> [--base <ref>]", file=sys.stderr)
-            return 2
-        base = args[index + 1]
-        del args[index:index + 2]
-    if len(args) < 2:
-        print("usage: run_profile.py <owner/repo> <repo_root> [--base <ref>]", file=sys.stderr)
+    options: dict[str, str] = {}
+    for name in ("--base", "--pr"):
+        if name in args:
+            index = args.index(name)
+            if index + 1 >= len(args):
+                print(USAGE, file=sys.stderr)
+                return 2
+            options[name] = args[index + 1]
+            del args[index:index + 2]
+    base = options.get("--base")
+    pr = options.get("--pr")
+    if len(args) < 2 or (pr is not None and not (pr.isdecimal() and int(pr) > 0)):
+        print(USAGE, file=sys.stderr)
         return 2
     repo, repo_root = args[0], args[1]
     try:
@@ -561,7 +572,17 @@ def main(argv: list[str]) -> int:
     # A calling flow's own command replaces the saved profile for its PR.
     try:
         import flow_mode  # noqa: PLC0415
-        profile = flow_mode.flow_profile(flow_mode.flow_for_active_run(repo))
+        if pr is not None:
+            profile = flow_mode.flow_profile(flow_mode.load_flow(repo, int(pr)))
+        else:
+            by_pr = flow_mode.active_flow_profiles(repo)
+            if len(by_pr) > 1 and any(by_pr.values()):
+                loops = ", ".join(f"#{number}" for number in by_pr)
+                print(f"run_profile.py: several loops are active in {repo} ({loops}) and they "
+                      "verify differently. Nothing was run. Run again with --pr <number> for "
+                      "the PR being verified.", file=sys.stderr)
+                return 2
+            profile = next(iter(by_pr.values()), None)
     except Exception:  # noqa: BLE001 — a broken state file must not stop verify
         profile = None
     if profile is None:

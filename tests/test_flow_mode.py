@@ -126,11 +126,13 @@ class TestFlowBlock:
         assert profile["timeout_seconds"] == 900
         assert flow_mode.flow_profile({"name": "dev-flow"}) is None
 
-    def test_flow_for_active_run_follows_the_active_pr(self, state):
-        assert flow_mode.flow_for_active_run("o/r") is None
+    def test_active_flow_profiles_lists_only_active_loops(self, state):
+        flow_mode.save_flow("o/r", 6, name="dev-flow", verify_command="true")
+        assert flow_mode.active_flow_profiles("o/r") == {}
         _active("o/r", 7)
+        assert flow_mode.active_flow_profiles("o/r") == {7: None}
         flow_mode.save_flow("o/r", 7, name="dev-flow", verify_command="true")
-        assert flow_mode.flow_for_active_run("o/r")["name"] == "dev-flow"
+        assert flow_mode.active_flow_profiles("o/r")[7]["flow"] == "dev-flow"
 
     def test_describe_names_every_change(self):
         line = flow_mode.describe_flow({"name": "dev-flow", "max_rereview_requests": 1, "verify_command": "bash g.sh"})
@@ -167,6 +169,72 @@ class TestProfileGateAndRunner:
                             verify_command=f"{sys.executable} -c \"raise SystemExit(3)\"")
         assert run_profile.main(["run_profile.py", "o/r", str(tmp_path)]) == 1
         assert json.loads(capsys.readouterr().out)["verification"] == "failed"
+
+
+class TestTwoActiveLoopsInOneRepo:
+    """Two worktrees of one repo can each run a loop; PR 8's started last."""
+
+    PASS = f"{sys.executable} -c \"print('ok')\""
+    FAIL = f"{sys.executable} -c \"raise SystemExit(3)\""
+
+    @pytest.fixture(autouse=True)
+    def _two_loops(self, state):
+        save_sticky_state({
+            "o/r#7": {"run": {"started_at": "2026-12-19T10:00:00Z", "update_seq": 1}},
+            "o/r#8": {"run": {"started_at": "2026-12-19T11:00:00Z", "update_seq": 1}},
+        })
+
+    def _run(self, tmp_path, *extra):
+        return run_profile.main(["run_profile.py", "o/r", str(tmp_path), *extra])
+
+    def test_pr_runs_its_own_flow_command_not_the_newest_loops(self, tmp_path, capsys):
+        flow_mode.save_flow("o/r", 7, name="flow-7", verify_command=self.FAIL)
+        flow_mode.save_flow("o/r", 8, name="flow-8", verify_command=self.PASS)
+        assert self._run(tmp_path, "--pr", "7") == 1
+        details = json.loads(capsys.readouterr().out)
+        assert [c["name"] for c in details["checks"]] == ["flow-7 verify"]
+
+    def test_pr_runs_its_flow_command_when_the_newest_loop_has_none(self, tmp_path, capsys):
+        flow_mode.save_flow("o/r", 7, name="flow-7", verify_command=self.FAIL)
+        assert self._run(tmp_path, "--pr", "7") == 1
+        assert json.loads(capsys.readouterr().out)["verification"] == "failed"
+
+    def test_pr_without_a_flow_runs_the_saved_profile(self, tmp_path, capsys):
+        judge.save_profile("o/r", source="confirmed",
+                           checks=[{"name": "saved", "command": self.PASS, "required": True}])
+        flow_mode.save_flow("o/r", 8, name="flow-8", verify_command=self.FAIL)
+        assert self._run(tmp_path, "--pr", "7") == 0
+        details = json.loads(capsys.readouterr().out)
+        assert [c["name"] for c in details["checks"]] == ["saved"]
+
+    @pytest.mark.parametrize("flow_pr", [7, 8])
+    def test_no_pr_is_refused_when_a_flow_command_could_be_the_wrong_one(
+        self, tmp_path, capsys, flow_pr
+    ):
+        flow_mode.save_flow("o/r", flow_pr, name="dev-flow", verify_command=self.PASS)
+        assert self._run(tmp_path) == 2
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "--pr" in captured.err and "#7" in captured.err and "#8" in captured.err
+
+    def test_no_pr_is_fine_when_every_loop_shares_the_saved_profile(self, tmp_path, capsys):
+        judge.save_profile("o/r", source="confirmed",
+                           checks=[{"name": "saved", "command": self.PASS, "required": True}])
+        assert self._run(tmp_path) == 0
+        assert json.loads(capsys.readouterr().out)["verification"] == "passed"
+
+    @pytest.mark.parametrize("extra", [["--pr"], ["--pr", "x"], ["--pr", "0"]])
+    def test_bad_pr_is_a_usage_error(self, tmp_path, capsys, extra):
+        assert self._run(tmp_path, *extra) == 2
+        assert "usage:" in capsys.readouterr().err
+
+    def test_edit_gate_does_not_block_the_flow_pr_because_of_a_newer_loop(self):
+        # The hook knows the repo, not the PR, so it can only fail open.
+        flow_mode.save_flow("o/r", 7, name="dev-flow", verify_command=self.PASS)
+        assert profile_required_for_repo("o/r") is False
+
+    def test_edit_gate_still_asks_when_no_loop_has_a_flow_command(self):
+        assert profile_required_for_repo("o/r") is True
 
 
 class TestRequestRereview:

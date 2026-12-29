@@ -36,15 +36,17 @@ from hook_runtime import load_hook_payload, tool_name  # noqa: E402
 def profile_required_for_repo(repo_full: str) -> bool:
     """True when an edit should be blocked pending a profile decision.
 
-    Requires an active loop for the repo and no saved profile. Fails open
-    (returns False) if the judge module can't be imported.
+    Requires an active loop for the repo and no saved profile. The hook knows
+    the repo, not the PR, so with several active loops one flow's verify
+    command is enough to allow the edit. Fails open (returns False) if the
+    judge module can't be imported.
     """
     if find_active_run(repo_full) is None:
         return False
     try:
         import flow_mode  # noqa: PLC0415
-        if flow_mode.flow_profile(flow_mode.flow_for_active_run(repo_full)) is not None:
-            return False  # the calling flow handed over its own verify command
+        if any(flow_mode.active_flow_profiles(repo_full).values()):
+            return False  # a calling flow handed over its own verify command
     except Exception:  # noqa: BLE001 — fail open like the rest of the gate
         return False
     try:
