@@ -27,6 +27,7 @@ import contextlib
 import json
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -158,7 +159,7 @@ class StateUnreadableError(OSError):
         super().__init__(
             f"can't read {path}. It may still hold every PR's loop settings, a calling flow's "
             "verify command included, so it was left as it is. Restore it. If that is not "
-            f"possible, move it away (mv '{path}' '{path}.bad'), then start the fetch again for "
+            f"possible, move it away (mv {shlex.quote(str(path))} {shlex.quote(f'{path}.bad')}), then start the fetch again for "
             "every PR with a running loop (a flow: with all its --flow settings) before "
             "verifying any of them."
         )

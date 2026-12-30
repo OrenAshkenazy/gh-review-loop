@@ -143,6 +143,14 @@ class TestFlowBlock:
         left = {key for key, entry in fgt.load_sticky_state().items() if "flow" in entry}
         assert left == {"o/r#8"}
 
+    def test_recording_the_run_ends_it_under_every_letter_case(self, state):
+        # A run left under the other spelling keeps the loop, and its hooks, active.
+        fgt.update_run_tracking(PullRequest("o", "r", 7), [])
+        fgt.update_run_tracking(PullRequest("O", "R", 7), [])
+        fgt.update_run_tracking(PullRequest("o", "r", 8), [])
+        fgt.clear_run_tracking(PullRequest("O", "R", 7))
+        assert [number for number, _ in fgt.loop_state.active_runs("o/r")] == [8]
+
     def test_cap_zero_is_a_cap_and_garbage_is_not(self):
         assert flow_mode.flow_cap({"max_rereview_requests": 0}) == 0
         assert flow_mode.flow_cap({"max_rereview_requests": True}) is None

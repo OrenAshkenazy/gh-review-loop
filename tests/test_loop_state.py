@@ -10,6 +10,7 @@ so we can observe whether the interpreter would have been spawned.
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -627,6 +628,15 @@ class TestStateLock:
         with pytest.raises(loop_state.StateUnreadableError, match="state.json"):
             loop_state.mutate_sticky_state(lambda state: state.setdefault("x", 1))
         assert self._state_file(tmp_path).read_bytes() == content
+
+    def test_the_recovery_command_works_for_a_path_with_a_quote(self, tmp_path, monkeypatch):
+        folder = tmp_path / "user's state"
+        folder.mkdir()
+        monkeypatch.setenv("GGRL_STATE_DIR", str(folder))
+        (folder / "state.json").write_text("{not json")
+        command = re.search(r"\((mv .*?)\), then", str(loop_state.StateUnreadableError())).group(1)
+        subprocess.run(["sh", "-c", command], check=True)
+        assert [p.name for p in folder.iterdir()] == ["state.json.bad"]
 
     def test_an_empty_state_is_not_an_unreadable_one(self, tmp_path, monkeypatch):
         monkeypatch.setenv("GGRL_STATE_DIR", str(tmp_path))

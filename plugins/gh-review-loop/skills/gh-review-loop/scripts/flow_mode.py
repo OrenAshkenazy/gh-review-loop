@@ -127,7 +127,7 @@ def _key(repo: str, pr: int) -> str:
     return f"{repo}#{int(pr)}"
 
 
-def _pr_keys(state: dict[str, Any], repo: str, pr: int) -> list[str]:
+def pr_keys(state: dict[str, Any], repo: str, pr: int) -> list[str]:
     """Every key holding this PR. GitHub names ignore letter case but entries
     are saved as the PR link was typed, so one PR can have several."""
     wanted = _key(repo, pr).casefold()
@@ -143,12 +143,12 @@ def _find_key(state: dict[str, Any], repo: str, pr: int) -> str | None:
         flow = entry.get(FLOW_KEY) if isinstance(entry, dict) else None
         return (True, str(flow.get("set_at") or "")) if isinstance(flow, dict) else (False, "")
 
-    return max(_pr_keys(state, repo, pr), key=newest_flow, default=None)
+    return max(pr_keys(state, repo, pr), key=newest_flow, default=None)
 
 
 def drop_flow(state: dict[str, Any], repo: str, pr: int) -> None:
     """Remove the PR's flow block from ``state`` in place, from every key it has."""
-    for key in _pr_keys(state, repo, pr):
+    for key in pr_keys(state, repo, pr):
         if isinstance(state[key], dict):
             state[key].pop(FLOW_KEY, None)
 

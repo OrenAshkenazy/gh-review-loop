@@ -3089,14 +3089,13 @@ def clear_run_tracking(pr: PullRequest) -> None:
     session has never seen down to URL-only stubs on its very first fetch.
     Clearing both together makes the next run start from a full render.
     """
-    key = _state_key(pr)
 
     def mutate(state: dict[str, Any]) -> None:
-        entry = state.get(key)
-        if isinstance(entry, dict):
-            for field in ("run", "render_baseline"):
-                entry.pop(field, None)
-        flow_mode.drop_flow(state, f"{pr.owner}/{pr.repo}", pr.number)
+        for key in flow_mode.pr_keys(state, f"{pr.owner}/{pr.repo}", pr.number):
+            entry = state[key]
+            if isinstance(entry, dict):
+                for field in ("run", "render_baseline", flow_mode.FLOW_KEY):
+                    entry.pop(field, None)
 
     mutate_sticky_state(mutate)
     # Drop the sentinel only when no loop remains anywhere — another repo's

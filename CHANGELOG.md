@@ -167,8 +167,9 @@ All notable changes to this project will be documented in this file. The format 
   now refuse, and the fetch stops before it reaches GitHub, with one message
   that says how to recover.
 - **A PR link typed in another letter case no longer hides the flow's verify
-  command.** The entry with the newest flow block is used, and saving or
-  clearing a flow covers every spelling of the repository name.
+  command.** The entry with the newest flow block is used, and saving a
+  flow, clearing it and `--record-run` cover every spelling of the repository
+  name.
 - **Two loops in one repo no longer run each other's checks.** In flow mode,
   `run_profile.py` took the verify command of the repo's newest active loop,
   so a loop in another worktree could pass on the wrong PR's checks or skip
