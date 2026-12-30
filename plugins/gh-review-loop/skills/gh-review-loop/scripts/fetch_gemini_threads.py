@@ -3089,13 +3089,13 @@ def clear_run_tracking(pr: PullRequest) -> None:
     session has never seen down to URL-only stubs on its very first fetch.
     Clearing both together makes the next run start from a full render.
     """
-    key = _state_key(pr)
 
     def mutate(state: dict[str, Any]) -> None:
-        entry = state.get(key)
-        if isinstance(entry, dict):
-            for field in ("run", "render_baseline", flow_mode.FLOW_KEY):
-                entry.pop(field, None)
+        for key in flow_mode.pr_keys(state, f"{pr.owner}/{pr.repo}", pr.number):
+            entry = state[key]
+            if isinstance(entry, dict):
+                for field in ("run", "render_baseline", flow_mode.FLOW_KEY):
+                    entry.pop(field, None)
 
     mutate_sticky_state(mutate)
     # Drop the sentinel only when no loop remains anywhere — another repo's
@@ -5768,6 +5768,10 @@ def main() -> int:
         return 1
     active_flow: dict[str, Any] | None = None
     try:
+        # Before anything reaches GitHub: with no readable state the loop has
+        # no cycle, receipt or flow settings to go by, and can save none.
+        if loop_state.sticky_state_unreadable():
+            raise loop_state.StateUnreadableError()
         prefs = load_preferences_with_fallback()
         cli_rereview_limit = args.max_rereview_requests
         # A cap passed without --flow is the caller's own total; one passed
@@ -6681,7 +6685,7 @@ def main() -> int:
                 post_or_update_sticky_receipt(pr, receipt, dry_run=receipt_dry_run)
             else:
                 post_pr_comment(pr, receipt, dry_run=receipt_dry_run)
-    except RuntimeError as exc:
+    except (RuntimeError, loop_state.StateUnreadableError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

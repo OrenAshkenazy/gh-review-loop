@@ -111,6 +111,46 @@ class TestFlowBlock:
         flow_mode.clear_flow("o/r", 7)
         assert fgt.load_sticky_state()["o/r#7"]["run"] == {"update_seq": 3}
 
+    def test_an_entry_in_another_letter_case_does_not_hide_the_flow(self, state):
+        # A PR link typed as O/R saves its run beside the flow's o/r entry.
+        saved = flow_mode.save_flow("o/r", 7, name="dev-flow", verify_command="gate")
+        fgt.update_run_tracking(PullRequest("O", "R", 7), [])
+        assert set(fgt.load_sticky_state()) == {"o/r#7", "O/R#7"}
+        assert flow_mode.load_flow("o/r", 7) == saved
+        assert flow_mode.load_flow("O/R", 7) == saved
+
+    def test_the_newest_flow_wins_and_a_save_leaves_only_one(self, state):
+        save_sticky_state({
+            "O/R#7": {"flow": {"name": "old", "set_at": "2026-12-01T00:00:00Z"}},
+            "o/r#7": {"flow": {"name": "new", "set_at": "2026-12-02T00:00:00Z"}},
+        })
+        assert flow_mode.load_flow("O/R", 7)["name"] == "new"
+        flow_mode.save_flow("O/R", 7, name="newest")
+        flows = [e["flow"]["name"] for e in fgt.load_sticky_state().values() if "flow" in e]
+        assert flows == ["newest"]
+
+    @pytest.mark.parametrize("clear", [
+        lambda: flow_mode.clear_flow("O/R", 7),
+        lambda: fgt.clear_run_tracking(PullRequest("O", "R", 7)),
+    ], ids=["clear_flow", "record_run"])
+    def test_clearing_reaches_the_flow_under_every_letter_case(self, state, clear):
+        save_sticky_state({
+            "O/R#7": {"run": {"update_seq": 1}, "flow": {"name": "a", "set_at": "2026-12-01T00:00:00Z"}},
+            "o/r#7": {"flow": {"name": "b", "set_at": "2026-12-02T00:00:00Z"}},
+            "o/r#8": {"flow": {"name": "other-pr"}},
+        })
+        clear()
+        left = {key for key, entry in fgt.load_sticky_state().items() if "flow" in entry}
+        assert left == {"o/r#8"}
+
+    def test_recording_the_run_ends_it_under_every_letter_case(self, state):
+        # A run left under the other spelling keeps the loop, and its hooks, active.
+        fgt.update_run_tracking(PullRequest("o", "r", 7), [])
+        fgt.update_run_tracking(PullRequest("O", "R", 7), [])
+        fgt.update_run_tracking(PullRequest("o", "r", 8), [])
+        fgt.clear_run_tracking(PullRequest("O", "R", 7))
+        assert [number for number, _ in fgt.loop_state.active_runs("o/r")] == [8]
+
     def test_cap_zero_is_a_cap_and_garbage_is_not(self):
         assert flow_mode.flow_cap({"max_rereview_requests": 0}) == 0
         assert flow_mode.flow_cap({"max_rereview_requests": True}) is None
@@ -247,6 +287,26 @@ class TestTwoActiveLoopsInOneRepo:
         captured = capsys.readouterr()
         assert captured.out == ""
         assert "state.json" in captured.err
+
+    def test_a_flow_fetch_keeps_an_unreadable_state_and_verify_still_refuses(
+        self, state, tmp_path, capsys, monkeypatch
+    ):
+        """The fetch used to save its own flow over the file, so another PR's
+        next verify found no flow and passed on the saved profile."""
+        judge.save_profile("o/r", source="confirmed",
+                           checks=[{"name": "saved", "command": self.PASS, "required": True}])
+        flow_mode.save_flow("o/r", 8, name="flow-8", verify_command=self.FAIL)
+        broken = b"\xff" + (state / "state.json").read_bytes()
+        (state / "state.json").write_bytes(broken)
+        monkeypatch.setattr(fgt, "run_gh", lambda *a, **k: pytest.fail("must stop before GitHub"))
+        monkeypatch.setattr(sys, "argv", [
+            "fetch", "--pr", "o/r#7", "--flow", "flow-7", "--verify-command", self.PASS])
+        assert fgt.main() == 1
+        err = capsys.readouterr().err
+        assert err.startswith("error: ") and "state.json" in err
+        assert (state / "state.json").read_bytes() == broken
+        assert self._run(tmp_path, "--pr", "8") == 2
+        assert capsys.readouterr().out == ""
 
     def test_no_state_file_still_runs_the_saved_profile(self, state, tmp_path, capsys):
         judge.save_profile("o/r", source="confirmed",

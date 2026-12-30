@@ -573,12 +573,9 @@ def main(argv: list[str]) -> int:
     # A calling flow's own command replaces the saved profile for its PR.
     try:
         import flow_mode  # noqa: PLC0415
-        from loop_state import sticky_state_path, sticky_state_unreadable  # noqa: PLC0415
+        from loop_state import StateUnreadableError, sticky_state_unreadable  # noqa: PLC0415
         if sticky_state_unreadable():
-            print(f"run_profile.py: can't read {sticky_state_path()}, so a calling flow's verify "
-                  "command may be lost. Nothing was run. Start the loop's fetch again (a flow: "
-                  "with its --flow settings), which rewrites the file, then verify.",
-                  file=sys.stderr)
+            print(f"run_profile.py: nothing was run: {StateUnreadableError()}", file=sys.stderr)
             return 2
         if pr is not None:
             profile = flow_mode.flow_profile(flow_mode.load_flow(repo, int(pr)))
