@@ -618,13 +618,19 @@ class TestStateLock:
         assert oct(path.stat().st_mode & 0o777) == "0o600"
         assert json.loads(path.read_text()) == {"a": 2}
 
-    def test_a_no_op_mutation_never_overwrites_an_unreadable_file(self, tmp_path, monkeypatch):
-        """An unreadable file reads as {}; a no-op such as clearing an absent
-        run must not save that emptiness over every PR's entry."""
+    @pytest.mark.parametrize("content", [b"{not json", b"[]", b'\xff{"o/r#7": {}}'])
+    def test_an_unreadable_file_is_never_written_over(self, tmp_path, monkeypatch, content):
+        """It may still hold every PR's entry, a flow's verify command included.
+        Saving one PR's change over it would lose the rest without a word."""
         monkeypatch.setenv("GGRL_STATE_DIR", str(tmp_path))
-        self._state_file(tmp_path).write_text("{not json")
-        loop_state.mutate_sticky_state(lambda state: state.pop("absent", None))
-        assert self._state_file(tmp_path).read_text() == "{not json"
+        self._state_file(tmp_path).write_bytes(content)
+        with pytest.raises(loop_state.StateUnreadableError, match="state.json"):
+            loop_state.mutate_sticky_state(lambda state: state.setdefault("x", 1))
+        assert self._state_file(tmp_path).read_bytes() == content
+
+    def test_an_empty_state_is_not_an_unreadable_one(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("GGRL_STATE_DIR", str(tmp_path))
+        self._state_file(tmp_path).write_text("{}")
         loop_state.mutate_sticky_state(lambda state: state.setdefault("x", 1))
         assert json.loads(self._state_file(tmp_path).read_text()) == {"x": 1}
 

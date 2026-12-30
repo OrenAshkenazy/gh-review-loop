@@ -146,6 +146,24 @@ def sticky_state_path() -> Path:
     return state_dir() / "state.json"
 
 
+class StateUnreadableError(OSError):
+    """state.json exists but can't be read, so it must not be written either.
+
+    An OSError, so a caller that already survives a failed state write
+    survives this one the same way.
+    """
+
+    def __init__(self) -> None:
+        path = sticky_state_path()
+        super().__init__(
+            f"can't read {path}. It may still hold every PR's loop settings, a calling flow's "
+            "verify command included, so it was left as it is. Restore it. If that is not "
+            f"possible, move it away (mv '{path}' '{path}.bad'), then start the fetch again for "
+            "every PR with a running loop (a flow: with all its --flow settings) before "
+            "verifying any of them."
+        )
+
+
 def _read_sticky_state() -> dict[str, Any] | None:
     """The state, ``{}`` when there is no file yet, None when it can't be read."""
     path = sticky_state_path()
@@ -296,7 +314,11 @@ def mutate_sticky_state(mutate: Callable[[dict[str, Any]], T]) -> T:
     the request provenance moved to append-only logs. The lock closes the
     window for everything that stays in this file.
 
-    Fails open. When the lock is busy past ``STATE_LOCK_WAIT_SECONDS`` or
+    Raises ``StateUnreadableError`` and writes nothing when the file exists but
+    can't be read: it reads as empty, and saving one PR's change over it would
+    erase the others'.
+
+    Otherwise fails open. When the lock is busy past ``STATE_LOCK_WAIT_SECONDS`` or
     cannot be established at all, the write still happens, after one warning
     on stderr: that is exactly today's unlocked behavior, and a correctness
     aid must never wedge the loop.
@@ -315,17 +337,13 @@ def mutate_sticky_state(mutate: Callable[[dict[str, Any]], T]) -> T:
                 f"{STATE_LOCK_WAIT_SECONDS}s; writing state.json anyway.",
                 file=sys.stderr,
             )
-        state = load_sticky_state()
-        if not isinstance(state, dict):
-            # load_sticky_state already guards this; the guard is repeated at
-            # the one point every writer passes through so a corrupt file can
-            # never reach a mutate function as anything but a dict.
-            state = {}
+        state = _read_sticky_state()
+        if state is None:
+            raise StateUnreadableError()
         before = json.dumps(state, sort_keys=True)
         result = mutate(state)
-        # A mutation that changed nothing is not written: an unreadable or
-        # corrupt file reads as {}, and saving that back would replace every
-        # PR's entry with nothing for a no-op such as clearing an absent run.
+        # A mutation that changed nothing, such as clearing an absent run, is
+        # not written.
         if json.dumps(state, sort_keys=True) != before or not path.exists():
             save_sticky_state(state)
     return result

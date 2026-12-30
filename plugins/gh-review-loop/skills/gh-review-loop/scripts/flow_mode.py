@@ -127,12 +127,30 @@ def _key(repo: str, pr: int) -> str:
     return f"{repo}#{int(pr)}"
 
 
-def _find_key(state: dict[str, Any], repo: str, pr: int) -> str | None:
+def _pr_keys(state: dict[str, Any], repo: str, pr: int) -> list[str]:
+    """Every key holding this PR. GitHub names ignore letter case but entries
+    are saved as the PR link was typed, so one PR can have several."""
     wanted = _key(repo, pr).casefold()
-    for key in state:
-        if isinstance(key, str) and key.casefold() == wanted:
-            return key
-    return None
+    return [key for key in state if isinstance(key, str) and key.casefold() == wanted]
+
+
+def _find_key(state: dict[str, Any], repo: str, pr: int) -> str | None:
+    """The PR's key; of several, the one with the newest flow block. Taking an
+    entry without one would verify with the saved profile, not the flow's command."""
+
+    def newest_flow(key: str) -> tuple[bool, str]:
+        entry = state[key]
+        flow = entry.get(FLOW_KEY) if isinstance(entry, dict) else None
+        return (True, str(flow.get("set_at") or "")) if isinstance(flow, dict) else (False, "")
+
+    return max(_pr_keys(state, repo, pr), key=newest_flow, default=None)
+
+
+def drop_flow(state: dict[str, Any], repo: str, pr: int) -> None:
+    """Remove the PR's flow block from ``state`` in place, from every key it has."""
+    for key in _pr_keys(state, repo, pr):
+        if isinstance(state[key], dict):
+            state[key].pop(FLOW_KEY, None)
 
 
 def _now() -> str:
@@ -183,6 +201,7 @@ def save_flow(
         ):
             flow["posted_before"] = earlier["posted_before"]
             flow["max_rereview_requests"] = earlier["posted_before"] + flow["rounds_left"]
+        drop_flow(state, repo, pr)
         entry[FLOW_KEY] = flow
         state[key] = entry
         return flow
@@ -226,13 +245,7 @@ def load_flow(repo: str, pr: int) -> dict[str, Any] | None:
 
 
 def clear_flow(repo: str, pr: int) -> None:
-    def mutate(state: dict[str, Any]) -> None:
-        key = _find_key(state, repo, pr)
-        entry = state.get(key) if key else None
-        if isinstance(entry, dict):
-            entry.pop(FLOW_KEY, None)
-
-    mutate_sticky_state(mutate)
+    mutate_sticky_state(lambda state: drop_flow(state, repo, pr))
 
 
 def active_flow_profiles(repo: str) -> dict[int, dict[str, Any] | None]:
